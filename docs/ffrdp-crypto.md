@@ -419,7 +419,7 @@ ffc_free(g_cr.fc); /* 再释放密码状态 */
 
 ```
 应用数据
-  │  SSL_write / SSL_read                ← 加解密、认证都在这里
+  │  SSL_write / SSL_read               ← 加解密、认证都在这里
   ▼
 TLS 记录（memory BIO）
   │  BIO_read / BIO_write
