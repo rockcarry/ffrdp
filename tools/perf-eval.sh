@@ -70,11 +70,30 @@ APWAIT="${APWAIT:-1}"             # 1 = 切 AP 时提示并等回车
 DRY="${DRY:-0}"
 OUT="${OUT:-$ROOT/logs/perf-$(date +%m%d-%H%M%S)}"
 
+# TARGET 里的主机名要先解析成 IPv4：ffrdp 的对端地址走 utils 的 ffrdp_addr_parse_text，
+# 只认数字 IPv4。直接给 `TARGET=chenk@home-server` 的话，客户端 ffrdp_init 会一直报
+# "failed to parse peer address"，测试程序按秒重连（一轮上千次），每档都记成 0.00 MB/s、
+# verify 0/1 —— 看着像"协议不行"，其实是地址没解析。ssh 仍用原样的 TARGET ✓。
+TARGET_HOST="${TARGET#*@}"
+TARGET_IP=""
+if [ -n "$TARGET" ]; then
+    case "$TARGET_HOST" in
+    *[!0-9.]*)
+        TARGET_IP="$(getent ahostsv4 "$TARGET_HOST" 2>/dev/null | awk 'NR==1{print $1}')"
+        if [ -z "$TARGET_IP" ]; then
+            printf '✗ 解析不出 %s 的 IPv4 地址（ffrdp 的地址只认数字 IPv4）\n' "$TARGET_HOST" >&2
+            printf '  改用 TARGET=%s@<ip>（当前: %s）\n' "${TARGET%%@*}" "$TARGET" >&2
+            exit 2
+        fi
+        ;;
+    esac
+fi
+
 say() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { echo "✗ $*" >&2; exit 2; }
 
 env_name() { case "$1" in lo) echo "lo（本地回环）";; slow) echo "慢 AP（有带宽限制）";; fast) echo "快 AP（无带宽限制）";; *) echo "$1";; esac; }
-env_host() { case "$1" in lo) echo "127.0.0.1";; *) echo "${TARGET#*@}";; esac; }
+env_host() { case "$1" in lo) echo "127.0.0.1";; *) echo "${TARGET_IP:-${TARGET#*@}}";; esac; }
 is_remote() { [ "$1" != "lo" ]; }
 
 # ── CPU 采样：/proc/<pid>/stat 的 utime+stime，跨**所有**匹配进程求和 ──────────
@@ -622,6 +641,7 @@ run_ap() {  # $1=kind $2=方向 $3=上行% $4=下行% $5=目录 $6=stamp
         > "$dir/ping.txt" 2>&1 ) &
     local ppid=$!
     env LOGDIR="$dir" STAMP="$st" KEEP_MUX=1 CLIENTS="$ncl" DIR="$dmode" DUMP_MS="$DUMP_MS" \
+        HOST="$(env_host "$CUR_ENV")" \
         $up_arg $dn_arg ./test.sh "$BIN" "$TARGET" "$PASS" "$DUR" > "$dir/testsh.out" 2>&1 \
         || say "  ⚠ test.sh 非零退出（看 $dir/testsh.out）"
     wait $ppid 2>/dev/null || true
@@ -759,6 +779,7 @@ echo " 性能评测  $OUT"
 echo " 环境 : $ENVS"
 echo " 场景 : $SCEN"
 echo " 参数 : DUR=${DUR}s  CLIENTS=${CLIENTS}  REPEAT=$REPEAT  BUILD=$BUILD  dump=${DUMP_MS}ms  TCP=$TCP"
+[ -n "$TARGET_IP" ] && echo " 目标 : ${TARGET_HOST} → ${TARGET_IP}（ffrdp 只认数字 IPv4，已自动解析）"
 echo "════════════════════════════════════════════════════════════════"
 [ -f "$BIN" ] || die "找不到二进制: $BIN（先 bash build.sh $BUILD）"
 

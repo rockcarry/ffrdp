@@ -36,6 +36,8 @@ libffrdp_la_LIBADD  = -lpthread
 # p2p 后端（可选）：configure 找到 libffp2p.pc（或显式给了 FFP2P_LIBS）才编
 # ------------------------------------------------------------------
 if HAVE_FFP2P
+# p2p 数据面后端单独一个文件：没有 libffp2p 的构建连它都不编（ffrdp.c 里的 *onffp2p:// 直接报错）
+libffrdp_la_SOURCES += lowlevel-p2p.c
 libffrdp_la_CPPFLAGS = $(AM_CPPFLAGS) -DFFRDP_WITH_FFP2P=1 $(libffp2p_CFLAGS)
 # 刻意**不**把 $(libffp2p_LIBS) 加进 LIBADD：静态归档不解析符号，加了只会让 libtool
 # 把 libffp2p 的整条传递依赖（-lcjson -lssl -lfaac ...）写进 libffrdp.la 的

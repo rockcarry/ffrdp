@@ -656,8 +656,8 @@ typedef struct {
 typedef struct {
     // ---- 上层边界 ----
     // 协议与应用线程只在这里见面：接收缓冲 + 几个"协议发布给应用看"的镜像量（协议自己的状态仍只被一个执行者碰）。
-    FFRDP_LOWLEVEL   *lowlevel;      // 传输层：socket/收包/定时都在它自己的工作线程里
-    void             *p2p;           // ffp2p 实例（只有 *onffp2p:// 才有；NULL = 普通 UDP 端点）
+    FFRDP_LOWLEVEL   *lowlevel;      // 传输层：socket/收包/定时都在它自己的工作线程里（ffp2p 实例也归它）
+    int               p2p;           // 1 = 本端点走 ffp2p（*onffp2p://）：几处时限与地址迁移判据要放宽
     int               closing;       // 应用说要关：让等待中的应用线程醒来并返回（全部访问都在锁内，不需要原子类型）
     FFRDP_CALLBACK    app_callback;  // 应用回调（v2 起：ACCEPT/CONNECT/DISCONN/ENCRYPT/DECRYPT/RECVDATA）
     void             *app_cbctx;
@@ -1100,36 +1100,38 @@ static FFRDPCONN *ffrdp_conn_lookup(FFRDPCONTEXT *ffrdp, int handle)
     return c;
 }
 
-// ── p2p（ffp2p 打洞）────────────────────────────────────────────────────────
+// ── p2p（ffrdp on ffp2p）：数据面由 lowlevel-p2p.c 托管 ─────────────────────
 #if FFRDP_WITH_FFP2P
-#include <ffp2p/ffp2p.h>
-// 这个 socket 是跟 ffp2p 共用的：它的保活/探测包（"FFP2" 开头）要交回去，
-// 否则 punch 的 dead_ms 计时看不到任何回包 ⇒ 30s 后误判对端失联（数据面其实好好的）。
-static int ffrdp_p2p_filter(void *user, uint8_t *buf, int len, const void *from)
+
+// 链路就绪（跑在 p2p 低层自己的工作线程上，与 RECV/TIMER 同一个线程）。
+// 为什么协议层只能在这里拿到对端地址：p2p 没有可配的地址，客户端的第一个 SYN 必须等链路
+// 真的通了才有的放矢 —— 那一刻库已经把对端的公网 ip:port 报上来了。
+// 中继腿也算就绪（via_relay=1）：对协议层来说"有一条能跑的腿"就是可用，区别只进日志。
+static void ffrdp_p2p_link_ready(void *user, const char *peer_text, int via_relay)
 {
     FFRDPCONTEXT *ffrdp = (FFRDPCONTEXT*)user;
-    if (!ffrdp || !ffrdp->p2p || len < 4) return 0;
-    if (buf[0] == 'F' && buf[1] == 'F' && buf[2] == 'P' && buf[3] == '2') {
-        ffp2p_data_feed(ffrdp->p2p, buf, len, from);
-        return 1;
-    }
-    return 0;
-}
-
-// 客户端的第一个 SYN 必须等到打洞成功：那时才知道对端的公网 ip:port。
-static void ffrdp_p2p_client_start(FFRDPCONTEXT *ffrdp, const char *peer_text)
-{
-    FFRDPCONN *c = &ffrdp->conn;
-    uint32_t   ip;
-    int        port;
+    FFRDPCONN    *c     = &ffrdp->conn;
 
     if (!peer_text || !peer_text[0]) { printf("<3> ffrdp: p2p 已连通但没给对端地址\n"); return; }
-    if (ffrdp_addr_parse_text((char*)peer_text, &ip, &port, -1) != 0 || port <= 0) {
-        printf("<2> ffrdp: p2p 对端地址 \"%s\" 不是 ip:port\n", peer_text);
+    if (ffrdp->is_server) {
+        // 这行必须两端都打：排障时"对端链路有没有通"全靠它（两端都通却没等到 SYN = 对端没走到这）。
+        printf("<6> ffrdp: p2p 链路就绪，对端 %s%s（服务端，等 SYN）\n",
+               peer_text, via_relay ? "（中继腿）" : "");
+        fflush(stdout);
         return;
     }
     pthread_mutex_lock(&ffrdp->lock);
-    c->peer_addr = ffrdp_addr_make(ip, (uint16_t)port);
+    // 协议层记的是**合成地址**（见 lowlevel.h 的 ffrdp_p2p_peer_addr）：换腿、NAT 换端口都不该被它当成"对端换了"。
+    c->peer_addr = ffrdp_p2p_peer_addr();
+    /* 同一条会话里库还会再报 LINK：打洞成功（腿升级）、以及链路失败后的 rebuild。那都不是
+     * "新传输"，重握手会把一条正在跑的会话打回 SYN_SENT —— 实测 cwnd 掉到 1、10s 后
+     * handshake timed out，业务停摆。只有会话真的没了（HS_NONE / HS_FAILED）才重新握手。 */
+    if (ffrdp->hs_enable && c->hs_state != HS_NONE && c->hs_state != HS_FAILED) {
+        pthread_mutex_unlock(&ffrdp->lock);
+        printf("<7> ffrdp: p2p 链路已在用（%s），不重握手\n", peer_text);
+        fflush(stdout);
+        return;
+    }
     if (ffrdp->hs_enable) {
         c->hs_state = HS_SYN_SENT;
         c->hs_start = NOW_MS();
@@ -1138,113 +1140,12 @@ static void ffrdp_p2p_client_start(FFRDPCONTEXT *ffrdp, const char *peer_text)
         ffrdp_arm_timer(ffrdp);
     }
     pthread_mutex_unlock(&ffrdp->lock);
-    printf("<6> ffrdp: p2p 链路就绪，对端 %s，开始握手\n", peer_text);
+    printf("<6> ffrdp: p2p 链路就绪，对端 %s%s，开始握手\n", peer_text, via_relay ? "（中继腿）" : "");
+    fflush(stdout);
 }
 
-// ffp2p 事件（跑在 ffp2p 自己的 worker 线程上，不能阻塞）。
-static long ffrdp_p2p_event(void *cbctx, int type, void *buf, int len)
-{
-    (void)len;
-    FFRDPCONTEXT *ffrdp = (FFRDPCONTEXT*)cbctx;
-    if (!ffrdp) return -1;
-    if (type == FFP2P_EVENT_CONNECTED) {
-        const FFP2P_CONN_INFO *ci = (const FFP2P_CONN_INFO*)buf;
-        long fd;
-
-        if (!ci) return 0;
-        // 顺序不能反：先让 ffp2p 停收这个 fd（否则两边抢包），再拿 fd，再交给本层。
-        ffp2p_set(ffrdp->p2p, FFP2P_KEY_DATA_DETACH, (void*)(intptr_t)1);
-        fd = ffp2p_get(ffrdp->p2p, FFP2P_KEY_FD, NULL);
-        if (fd < 0) { printf("<2> ffrdp: p2p 没有可用的 fd\n"); return 0; }   /* fd 0 是合法的 */
-        if (ffrdp_udp_lowlevel_attach(ffrdp->lowlevel, (uintptr_t)fd, ffrdp_p2p_filter, ffrdp) != 0) {
-            printf("<2> ffrdp: 接管 p2p fd 失败\n");
-            return 0;
-        }
-        // 这行必须两端都打：排障时"对端有没有 attach"全靠它（没有 = 对端 punch 还在收包，
-        // 会把我方发过去的所有帧当非 FFP2 包丢掉，现象是"打洞成功但握手一直不通"）。
-        if (ffrdp->is_server) printf("<6> ffrdp: p2p 链路就绪，对端 %s（服务端，等 SYN）\n", ci->addr);
-        if (!ffrdp->is_server) ffrdp_p2p_client_start(ffrdp, ci->addr);
-    } else if (type == FFP2P_EVENT_DISCONNECTED) {
-        printf("<3> ffrdp: p2p 链路断开（reason %d），交给协议判死\n", buf ? *(int*)buf : -1);
-    }
-    return 0;
-}
-
-// 建 ffp2p 实例并启动（失败返回 -1）。没有 libffp2p 时这里就是一条明确的报错。
-static int ffrdp_p2p_start(FFRDPCONTEXT *ffrdp, const char *p2p_params)
-{
-    char params[640];
-
-    if (!strstr(p2p_params, "server:")) { printf("ffrdp_init: p2p 必须给 server:<信令服务器>\n"); return -1; }
-    /* local:<UUID> 缺了 ffp2p 也能 init 成功，但永远建不了链，现象是"等 30s 后判死"。 */
-    if (!strstr(p2p_params, "local:"))
-        printf("<2> ffrdp: p2p 没有给 local:<本机 UUID>，将无法建链\n");
-    /* 被动端（ffrdpsonffp2p，不配 remote）只能靠 sync 拿到链路与对端候选，而 ffp2p 默认
-     * sync_idle = 30 s ⇒ 打洞要等半分钟，比协议层握手(handshake_ms)和应用层建链超时都长。
-     * 这里只补"没显式给"的 sync_idle（10 s：再快就变成频繁打信令，线上跑 natapp 隧道时更明显）；
-     * 用户写了 sync_idle 就完全听用户的。 */
-    snprintf(params, sizeof(params), "%s", p2p_params);
-    {   size_t n = strlen(params);
-
-        if (!strstr(params, "sync_idle") && n + 24 < sizeof(params))
-            snprintf(params + n, sizeof(params) - n, ",i_sync_idle:10000");
-    }
-    /* 稳定期（默认 8 s，可用 i_stabilize:0 关掉 / 任意 ms 覆盖）：
-     * 打洞刚通的十几秒里路径还在抖（两端 NAT 的映射/过滤没稳住），这时一接管 fd 就往对端
-     * 灌 1200 B 的帧，实测会"只过 20 B 的 HELLO、帧一个都过不去"：两端 sendto 全成功、punch 的
-     * KEEP 收不到 ACK（报 one-way），15 s 后判死、重建上下文、再打洞循环。
-     * 反过来，先让 ffp2p 用 300 ms 一个的 HELLO 小包把这条路跑稳（双向连续有包）再接管，就稳。
-     *
-     * 这里给的是**上限**（不是时长）：libffp2p 现在按"攒够 N 个无丢包来回"退出
-     * （ffp2p 层缺省 N=32、40 ms 一个探活，见 i_stabilize_probes / i_stabilize_probe_ms；
-     * 200 ms RTT 的路径约 7.7 s 才交接），这个上限只用来兜底失败重打洞。
-     * 注意成对配：N × (RTT + 探活间隔) 必须小于这里的上限，否则永远攒不够 ⇒ 一直判失败。
-     * 实测（只统计打洞已成功、确实发生交接的轮次）：
-     *   300 ms 探活：4 s(13 个来回) 0/2 ✗，5 s(16) 5/5，8 s(26) 6/7，10 s(33) 7/7；
-     *   30 ms 探活：0.5 s(17) 1/3，0.7 s(18) 1/1 ✓，1 s(27~33) 4/4 ✓；
-     *   60 ms 探活：1 s(16) 0/1 ✗，2 s(33) ✓。
-     * 所以准据是来回**次数**（≥30 稳、≤17 不稳），不是秒数 —— 别再把这里当成"等多久"。
-     * ⚠ 原来这里注入的是 8000：它和 ffp2p 旧缺省 N=12 是配套的，但现场实测 N=12 只有
-     * 602 ms 就攒满 ⇒ 交权后大包单向黑洞（握手成功、服务端 accept ok，客户端却 recv_seq 恒 0）。
-     * 现在 N 提到 32（7.7 s @200 ms RTT），上限必须同步给到 15 s，否则永远攒不够。
-     * 用户显式给了 i_stabilize 就完全听用户的。 */
-    {   size_t n = strlen(params);
-
-        /* 只认 "i_stabilize:"：原来写的是 "stabilize"，用户只配 i_stabilize_probes 时
-         * 也会命中 ⇒ 上限反而不注入，攒不够就一路判失败（两个键必须成对生效）。 */
-        if (!strstr(params, "i_stabilize:") && n + 26 < sizeof(params))
-            snprintf(params + n, sizeof(params) - n, ",i_stabilize:15000");
-    }
-    ffrdp->p2p = ffp2p_init((void*)params, ffrdp_p2p_event, ffrdp);
-    if (!ffrdp->p2p) { printf("failed to init ffp2p !\n"); return -1; }
-    if (ffp2p_set(ffrdp->p2p, FFP2P_KEY_STATE, (void*)(intptr_t)1) != 0) {
-        printf("<2> ffrdp: ffp2p 启动失败（params \"%s\"）\n", params);
-        ffp2p_exit(ffrdp->p2p); ffrdp->p2p = NULL;
-        return -1;
-    }
-    printf("<6> ffrdp: p2p 已启动（%s）\n", params);
-    return 0;
-}
-
-// 退出前先把数据面交回 ffp2p（i_data_detach=0）：移交模式下 ffp2p 的 exit **不关** fd
-// （fd 归上层），而 lowlevel 也不拥有它 ⇒ 不交回就是句柄泄漏。交回后由 ffp2p 负责 close。
-#define FFRDP_P2P_STOP(f) do {                                                  \
-        if ((f)->p2p) {                                                         \
-            ffp2p_set((f)->p2p, FFP2P_KEY_DATA_DETACH, (void*)(intptr_t)0);     \
-            ffp2p_set((f)->p2p, FFP2P_KEY_STATE, (void*)(intptr_t)0);           \
-            ffp2p_exit((f)->p2p);                                               \
-            (f)->p2p = NULL;                                                    \
-        }                                                                       \
-    } while (0)
 #else
-static int ffrdp_p2p_start(FFRDPCONTEXT *ffrdp, const char *p2p_params)
-{
-    (void)ffrdp; (void)p2p_params;
-    printf("<2> ffrdp_init: *onffp2p:// 需要 libffp2p，本版本未编译 p2p 支持（FFRDP_WITH_FFP2P=0）\n");
-    return -1;
-}
-
-#define FFRDP_P2P_STOP(f) do { (void)(f); } while (0)
+// 没有 libffp2p：*onffp2p:// 在 ffrdp_init 里直接报错（上面那条链不会有人调）。
 #endif
 
 // 配置串解析（v2）："ffrdps://ip[:port][,key:val]..." / "ffrdpc://ip[:port][,key:val]..."。
@@ -1339,6 +1240,7 @@ void* ffrdp_init(void *params, FFRDP_CALLBACK callback, void *cbctx)
     ffrdp->hs_retry_max = hs_retry_max > 0 ? hs_retry_max : 0;
     ffrdp->idle_ms      = idle_ms;
     ffrdp->hs_enable    = hs_enable ? 1 : 0;
+    ffrdp->p2p          = p2p ? 1 : 0;   // 只影响协议侧的时限/地址迁移判据，数据面由 lowlevel 决定
     // 连接表：0 号固定给内嵌主连接（句柄 0 = 代号 0 * 16 + 槽 0 ✓）⇒ 服务端可用槽是 1..maxconn-1 ✓。
     ffrdp->table[0]     = &ffrdp->conn;
     ffrdp->nconn        = 1; // 水位
@@ -1346,6 +1248,19 @@ void* ffrdp_init(void *params, FFRDP_CALLBACK callback, void *cbctx)
 
     // 主连接（P4）：单连接阶段协议只跑在它上面；多连接按地址分发是下一步。
     FFRDPCONN *c = &ffrdp->conn;
+#if FFRDP_WITH_FFP2P
+    if (p2p) {
+        // 库的业务载荷上限（明文 1400 / 帧层加密 1384）比以太网 MTU 小：一个 ffrdp 帧是
+        // 4 字节头 + mss（FEC 帧再 +2），超了 ffp2p_client_send 只会返回 -1 ⇒ 现象是"链路
+        // 上去了却一个字节都过不去"（协议侧只看到重传）。所以按上限钳住，而不是等它失败。
+        int lim = ffrdp_p2p_mss_limit(p2p_params);
+
+        if (smss > lim) {
+            printf("<6> ffrdp: p2p 的 mss 由 %d 收到 %d（libffp2p 业务载荷上限）\n", smss, lim);
+            smss = lim;
+        }
+    }
+#endif
     ffrdp_conn_init(c, smss, sfec);
     // ①-45：客户端/服务端的内嵌主连接都**不预分配**任何接收存储 —— 第一帧到达时按需分配接收环 ✓。
     ffrdp->tick_ffrdp_dump = NOW_MS();
@@ -1366,33 +1281,44 @@ void* ffrdp_init(void *params, FFRDP_CALLBACK callback, void *cbctx)
     {
         char llparams[128], peer[128];
         if (p2p) {
-            // 外部 fd 模式：本层不建 socket、不 bind，等 ffp2p 打洞成功后 attach 进来
+            // 库托管数据面：本层没有 socket、也没有 fd 要接管；参数就是 ffp2p 的 key:value 串。
             ffrdp->is_server = server ? 1 : 0;
-            snprintf(llparams, sizeof(llparams), "p2p");
-        } else if (server) {
-            ffrdp->is_server = 1;
-            // 允许直接给传输层的原样写法（"bind:..."），其余情况由这里补前缀。
-            if (addr && strncmp(addr, "bind:", 5) == 0) snprintf(llparams, sizeof(llparams), "%s", addr);
-            else snprintf(llparams, sizeof(llparams), "bind:%s", (addr && *addr) ? addr : "0.0.0.0");
-        } else snprintf(llparams, sizeof(llparams), "none");
-        ffrdp->lowlevel = ffrdp_udp_lowlevel_init(llparams, ffrdp_lowlevel_cb, ffrdp);
-        if (!ffrdp->lowlevel) {
-            printf("failed to start the lowlevel transport !\n");
-            goto failed;
-        }
-        if (p2p) {
-            // 必须在 lowlevel 之后：CONNECTED 回调里要 attach 到它
-            if (ffrdp_p2p_start(ffrdp, p2p_params) != 0) goto failed;
-        } else if (!server) {
-            uint32_t peer_ip;
-            int      peer_port;
-            snprintf(peer, sizeof(peer), "%s", (addr && *addr) ? addr : "127.0.0.1");
-            // 解析走共享约定（utils）；"对端必须给真端口（0 不算）"是协议这边的策略。
-            if (ffrdp_addr_parse_text(peer, &peer_ip, &peer_port, FFRDP_ADDR_DEFAULT_PORT) != 0 || peer_port <= 0) {
-                printf("failed to parse peer address \"%s\" !\n", peer);
+#if FFRDP_WITH_FFP2P
+            // 两段式：先挂句柄、再 start —— 链路就绪回调要发第一个 SYN，那一刻 lowlevel 必须就位。
+            ffrdp->lowlevel = ffrdp_p2p_lowlevel_init(p2p_params, ffrdp_lowlevel_cb, ffrdp,
+                                                      ffrdp_p2p_link_ready, ffrdp);
+            if (!ffrdp->lowlevel) { printf("failed to create the p2p lowlevel !\n"); goto failed; }
+            if (ffrdp_p2p_lowlevel_start(ffrdp->lowlevel) != 0) {
+                printf("<2> ffrdp: p2p 启动失败（params \"%s\"）\n", p2p_params);
                 goto failed;
             }
-            c->peer_addr = ffrdp_addr_make(peer_ip, (uint16_t)peer_port);
+#else
+            printf("<2> ffrdp_init: *onffp2p:// 需要 libffp2p，本版本未编译 p2p 支持（FFRDP_WITH_FFP2P=0）\n");
+            goto failed;
+#endif
+        } else {
+            if (server) {
+                ffrdp->is_server = 1;
+                // 允许直接给传输层的原样写法（"bind:..."），其余情况由这里补前缀。
+                if (addr && strncmp(addr, "bind:", 5) == 0) snprintf(llparams, sizeof(llparams), "%s", addr);
+                else snprintf(llparams, sizeof(llparams), "bind:%s", (addr && *addr) ? addr : "0.0.0.0");
+            } else snprintf(llparams, sizeof(llparams), "none");
+            ffrdp->lowlevel = ffrdp_udp_lowlevel_init(llparams, ffrdp_lowlevel_cb, ffrdp);
+            if (!ffrdp->lowlevel) {
+                printf("failed to start the lowlevel transport !\n");
+                goto failed;
+            }
+            if (!server) {
+                uint32_t peer_ip;
+                int      peer_port;
+                snprintf(peer, sizeof(peer), "%s", (addr && *addr) ? addr : "127.0.0.1");
+                // 解析走共享约定（utils）；"对端必须给真端口（0 不算）"是协议这边的策略。
+                if (ffrdp_addr_parse_text(peer, &peer_ip, &peer_port, FFRDP_ADDR_DEFAULT_PORT) != 0 || peer_port <= 0) {
+                    printf("failed to parse peer address \"%s\" !\n", peer);
+                    goto failed;
+                }
+                c->peer_addr = ffrdp_addr_make(peer_ip, (uint16_t)peer_port);
+            }
         }
     }
 
@@ -1411,7 +1337,7 @@ void* ffrdp_init(void *params, FFRDP_CALLBACK callback, void *cbctx)
 
 failed:
     if (ffrdp->lowlevel) { ffrdp->lowlevel->exit(ffrdp->lowlevel); ffrdp->lowlevel = NULL; }
-    FFRDP_P2P_STOP(ffrdp);  // lowlevel 线程已停 ⇒ 现在才能关 ffp2p（那个 fd 是它的）
+    // ffp2p 实例归传输层所有：它的 exit 已经先停线程、再关库（见 lowlevel-p2p.c）。
     pthread_cond_destroy (&ffrdp->cond);
     pthread_mutex_destroy(&ffrdp->lock);
     free(ffrdp);
@@ -1499,10 +1425,8 @@ void ffrdp_exit(void *ctxt)
     // 先停线程 + join（socket 是它自己关的，见 lowlevel.h）。**必须在摘掉把手之前**：工作线程此刻可能正在
     // 回调里跑一整段（ffrdp_tick_conn 会经 ffrdp_send_data_frame 用 ffrdp->lowlevel）—— 先前这里先把 lowlevel
     // 置 NULL 再 exit，那把正在跑的 tick 就会在 ffrdp_send_data_frame 里对 NULL 取成员（ffrdp->lowlevel->send ✓），实测 0.17% 的收尾段错误就是这么来的。
-    if (ll) ll->exit(ll);
+    if (ll) ll->exit(ll);   // 停本层线程 + join，ffp2p 实例随之关掉（都是它自己的线程/句柄）
     FFEXIT_STAGE(3);   // lowlevel 线程已停 + join 完
-    // lowlevel 已不再读那个 fd ⇒ 现在才能关 ffp2p（fd 归它；反过来的话接收线程会踩到已关闭句柄）
-    FFRDP_P2P_STOP(ffrdp);
     pthread_mutex_lock(&ffrdp->lock);
     ffrdp->lowlevel = NULL; // 线程已停、handle 也已被它自己释放 ⇒ 现在摘掉才安全
     // ⚠️ 按需分配的连接**必须等在这里**再放 ✗✓：工作线程刚刚可能正跑在

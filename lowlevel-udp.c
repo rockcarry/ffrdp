@@ -42,13 +42,9 @@ typedef struct {
     void (*exit )(void *fl);
 
     #define FLAG_BIND_ADDR (1 << 0)
-    #define FLAG_EXT_FD    (1 << 1) // fd 由上层（ffp2p 打洞）持有：本层不建、不 bind、不 close
     uint32_t           flags;
     struct sockaddr_in addr;
     int                sockfd;
-    int                ext_ready;   // 外部 fd 的非阻塞/缓冲区选项已经设过
-    FFRDP_LOWLEVEL_FLT filter;      // 可选：包先过它，返回非 0 = 已被上层消费（不当 FFRDP 帧）
-    void              *filter_user;
     FFRDP_LOWLEVEL_CB  callback;
     void              *cbctx;
     MOD_THREAD         mthread;
@@ -79,9 +75,9 @@ typedef struct {
     // RX 批上限 = FFRDP_LOWLEVEL_RX_BATCH_MAX（文件头的重扫选出来的 4 ✓）。
     int             rx_batch;         // 一圈最多收几帧（= FFRDP_LOWLEVEL_RX_BATCH_MAX ✓）
     int             bufsize;          // 套接字缓冲请求值（字节 ✓）= FFRDP_LOWLEVEL_BUFSIZE_KB * 1024
-    // 发送失败（**不受 FFRDP_DIAG 门控**）：p2p 模式下这个 fd 与 ffp2p 共用，一旦它坏了
-    // （EBADF/ENETUNREACH/ENOBUFS/EWOULDBLOCK 长挂），协议侧只会看到 counter_send_err 涨，
-    // 而日志里一个字节都没有 ⇒ "打洞成功但数据面不通"根本无从判断是没发还是没回。
+    // 发送失败（**不受 FFRDP_DIAG 门控**）：这个 fd 一旦坏了（EBADF/ENETUNREACH/ENOBUFS/
+    // EWOULDBLOCK 长挂），协议侧只会看到 counter_send_err 涨，而日志里一个字节都没有
+    // ⇒ "链路到底通不通"根本无从判断是没发还是没回。
     uint32_t        tx_fail;          // sendto 没送满 len 的次数（含 EWOULDBLOCK）
     int             tx_fail_errno;    // 最近一次的 errno
     int             tx_fail_eagain;   // 其中 EWOULDBLOCK 的次数（本地发送缓冲满，不作错误但要看得到）
@@ -292,7 +288,7 @@ static void* ffrdp_udp_lowlevel_proc(void *arg)
             printf("<2> ffrdp-udp failed to create the wakeup socket\n");
             usleep(100 * 1000); continue;
         }
-        if (udp->sockfd < 0 && !(udp->flags & FLAG_EXT_FD)) {
+        if (udp->sockfd < 0) {
             udp->sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
             socket_setopt(udp->sockfd, "reuse_addr" , 1); // enable reuse addr
             // 非阻塞：交不出去的帧要作为错误回到调用方 ✓，不能在收包循环里卡住 ✓。
@@ -313,23 +309,6 @@ static void* ffrdp_udp_lowlevel_proc(void *arg)
                 printf("<2> udpproxy failed to bind socket to port %d !\n", ntohs(udp->addr.sin_port));
                 closesocket(udp->sockfd); udp->sockfd = -1; usleep(100 * 1000); continue;
             }
-        }
-
-        // 外部 fd（p2p）：那个 socket 是 ffp2p 建好并 bind 过的，这里只补本层需要的选项。
-        if ((udp->flags & FLAG_EXT_FD) && udp->sockfd >= 0 && !udp->ext_ready) {
-            socket_setopt(udp->sockfd, "nonblock_io", 1);
-            socket_setopt(udp->sockfd, "send_buffer", udp->bufsize);
-            socket_setopt(udp->sockfd, "recv_buffer", udp->bufsize);
-#if FFRDP_DIAG
-            {   // ext fd 上这些值原本全是 0（dump 里看着像"内核一点缓冲都没给"）⇒ 补读一次真实值
-                socklen_t sl = sizeof(int);
-                udp->buf_rcv_eff = udp->buf_snd_eff = 0;
-                getsockopt(udp->sockfd, SOL_SOCKET, SO_RCVBUF, (void*)&udp->buf_rcv_eff, &sl);
-                sl = sizeof(int);
-                getsockopt(udp->sockfd, SOL_SOCKET, SO_SNDBUF, (void*)&udp->buf_snd_eff, &sl);
-            }
-#endif
-            udp->ext_ready = 1;
         }
 
 #if FFRDP_DIAG
@@ -359,7 +338,7 @@ static void* ffrdp_udp_lowlevel_proc(void *arg)
         int    maxfd = udp->notify;
         FD_ZERO(&rfds);
         FD_SET(udp->notify, &rfds);
-        // 外部 fd 模式在注入之前 sockfd 是 -1：只能等 notify（FD_SET(-1) 是未定义行为 ✓）。
+        // socket 还没建出来时 sockfd 是 -1：只能等 notify 与期限（FD_SET(-1) 是未定义行为 ✓）。
         if (udp->sockfd >= 0) {
             FD_SET(udp->sockfd, &rfds);
             if (udp->sockfd > maxfd) maxfd = udp->sockfd;
@@ -394,9 +373,6 @@ static void* ffrdp_udp_lowlevel_proc(void *arg)
                     LSTAT_SET(udp, stat_rx_errno, socket_errno());
                     break;
                 }
-                // p2p：这个 socket 是跟 ffp2p 共用的，它的保活/探测包也在这条队列上
-                // ⇒ 先交给上层认领（"FFP2" 开头），认领走的不算 FFRDP 帧。
-                if (udp->filter && udp->filter(udp->filter_user, buf, ret, &from)) continue;
                 frames++; LSTAT(udp, stat_rx_frames); if (frames == 1) LSTAT(udp, stat_lap_frame);
                 if (udp->callback) {
                     // msg 带来源地址 ⇒ 回复能原路 send() 回去 ✓（这是本层报地址的唯一原因 ✓）；buf 是每圈复用的栈缓冲 ⇒
@@ -522,12 +498,12 @@ static void* ffrdp_udp_lowlevel_proc(void *arg)
     printf("udp lowlevel arm cost: from loop %u calls %u us, from other threads %u calls %u us\n",
            udp->stat_arm_n_loop, udp->stat_arm_us_loop, udp->stat_arm_n_other, udp->stat_arm_us_other);
 #endif
-    // 这一行**不受 FFRDP_DIAG 门控**：p2p 的现场就是"发不出去还是收不到"，ship 构建也要看得到。
+    // 这一行**不受 FFRDP_DIAG 门控**：现场就是"发不出去还是收不到"，ship 构建也要看得到。
     printf("udp lowlevel summary: %u sendto failures (last errno %d, of which EWOULDBLOCK %d)\n",
            udp->tx_fail, udp->tx_fail_errno, udp->tx_fail_eagain);
     fflush(stdout);
-    // 外部 fd（p2p）不归本层：它属于 ffp2p，这里关掉会让对端以为链路没了
-    if (!(udp->flags & FLAG_EXT_FD)) closesocket(udp->sockfd);
+    // socket 归本线程：它建的就由它关（另一条低层 lowlevel-p2p.c 不走这条路，也没有 fd 要关）。
+    if (udp->sockfd >= 0) closesocket(udp->sockfd);
     udp->sockfd = -1;
     {   int fd = udp->notify;
         udp->notify = -1;  // 先摘引用、再关：晚到的 timer() 只会看到"没有"，不会发到已关的 fd 上
@@ -561,22 +537,8 @@ static int ffrdp_udp_lowlevel_send(void *fl, uint64_t addr, uint8_t *buf, int le
 {
     UDP_LOWLEVEL *udp = (UDP_LOWLEVEL *)fl;
     struct sockaddr_in to;
-    // sockfd < 0 = 还没有 socket（p2p 模式下是"ffp2p 还没把 fd 交过来"）⇒ 这也不是"对端
-    // 收不到"，而是我们压根没发。原来这一支**完全静默**，p2p 上看起来就像"一直发但没回包" ✗。
-    if (!udp || !buf || len <= 0 || udp->sockfd < 0) {
-        // 只有 p2p（外部 fd）模式才值得记：普通模式本层自己在 worker 起来时建 socket，
-        // 建好之前应用先发一两帧是正常的，打出来只是噪音。
-        if (udp && (udp->flags & FLAG_EXT_FD)) {
-            udp->tx_fail++;
-            udp->tx_fail_errno = (udp->sockfd < 0) ? EBADF : EINVAL;
-            if (udp->tx_fail <= 3 || (udp->tx_fail % 500) == 0) {
-                printf("<3> ffrdp-udp send: p2p fd not handed over yet (fd %d), %u frames dropped\n",
-                       udp->sockfd, udp->tx_fail);
-                fflush(stdout);
-            }
-        }
-        return -1;
-    }
+    // sockfd < 0 = 本线程还没把 socket 建出来（应用可以先发几帧）⇒ 这一帧没发出去，由重传补。
+    if (!udp || !buf || len <= 0 || udp->sockfd < 0) return -1;
     ffrdp_udp_addr_unpack(addr, &to);
 #if FFRDP_DIAG
     // ①-40：量"发侧的突发" —— 发送**之前**取时刻（sendto 的耗时属于内核，不该算进帧间隔 ✓）。
@@ -603,7 +565,7 @@ static int ffrdp_udp_lowlevel_send(void *fl, uint64_t addr, uint8_t *buf, int le
     if (ret > 0) LSTAT_ADD(udp, stat_tx_bytes, ret);
     if (ret == len) return 0;
     // 非阻塞 ⇒ 发送缓冲满是繁忙链路上的正常答复 ✓（不值得每帧打一行 ✓）；其余才算真错误 ✓。
-    // 但"完全不打"曾让 p2p 的"发不出去"看起来和"发出去没回包"一模一样 ⇒ 现在一律记账，
+    // 但"完全不打"曾让"发不出去"和"发出去没回包"看起来一模一样 ⇒ 现在一律记账，
     // 只按次数限频打日志（前 3 次 + 每 500 次一条），并单独数 EWOULDBLOCK。
     {   int err = socket_errno();
         udp->tx_fail++;
@@ -649,8 +611,6 @@ static int ffrdp_udp_lowlevel_parse_params(UDP_LOWLEVEL *udp, char *params)
     // "none": 明确表示"这个端点不绑定"（客户端就是这样：源端口由内核在第一次发包时定）。它是一条正常
     // 的配置，不是笔误，所以不打印、也没有 flags 位 —— 没有 FLAG_BIND_ADDR，接收线程就不去 bind。
     if (strcmp(params, "none") == 0) return 0;
-    // "p2p"：fd 由上层（ffp2p 打洞成功）注入，本层不建 socket、不 bind
-    if (strcmp(params, "p2p") == 0) { udp->flags |= FLAG_EXT_FD; return 0; }
     if (strncmp(params, "bind:", 5) != 0) {
         printf("<3> ffrdp-udp params \"%s\" is not \"bind:ip:port\" or \"none\", no bind address is set\n", params);
         return 0;
@@ -666,35 +626,6 @@ static int ffrdp_udp_lowlevel_parse_params(UDP_LOWLEVEL *udp, char *params)
     udp->addr.sin_port        = htons((uint16_t)port);
     udp->addr.sin_addr.s_addr = htonl(ip);
     udp->flags |= FLAG_BIND_ADDR;
-    return 0;
-}
-
-// 外部 fd 注入（p2p）：接管 fd 的收发，但**不拥有**它（不 close）。可在运行中重复调用：
-// ffp2p 重新打洞换了端口时，fd 会换一个，旧的自然由它自己关。
-int ffrdp_udp_lowlevel_attach(void *fl, uintptr_t fd, FFRDP_LOWLEVEL_FLT filter, void *user)
-{
-    UDP_LOWLEVEL *udp = (UDP_LOWLEVEL *)fl;
-    int           s   = (int)(intptr_t)fd;
-
-    // fd == 0 是合法的（stdin 关掉的守护进程里 socket() 就可能拿到 0）⇒ 只挡负数。
-    if (!udp || s < 0) return -1;
-    // 本层的 sockfd 是 int（与 send/recv 那几处一致）：装不进去就明确拒绝，别静默截断
-    if ((uintptr_t)(intptr_t)s != fd) {
-        printf("<2> ffrdp-udp attach: fd %p does not fit in int on this build\n", (void*)(intptr_t)fd);
-        return -1;
-    }
-
-    pthread_mutex_lock(&udp->lock);
-    // filter 必须先于 sockfd 写：工作线程一看到新 sockfd 就会开始 recv 并回调 filter，
-    // 顺序反了那几个包会落进 FFRDP 的帧解析（FFP2 保活包被当垃圾丢掉，连累 punch 判死）。
-    udp->filter      = filter;
-    udp->filter_user = user;
-    udp->sockfd      = s;
-    udp->ext_ready   = 0;  // 新 fd：非阻塞/缓冲要重设一遍（由工作线程做）
-    udp->flags      |= FLAG_EXT_FD;
-    pthread_mutex_unlock(&udp->lock);
-
-    ffrdp_udp_notify(udp); // 叫醒可能正永久睡着的接收线程
     return 0;
 }
 

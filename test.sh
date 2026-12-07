@@ -179,7 +179,8 @@ DUMP_MS="${DUMP_MS:-0}"
 case "$DUMP_MS" in ''|*[!0-9]*) echo "✗ DUMP_MS 必须是整数毫秒（0 = 程序默认）: $DUMP_MS"; exit 2;; esac
 DUMP_ARG=""; [ "$DUMP_MS" != 0 ] && DUMP_ARG="--dump_ms=$DUMP_MS"
 
-HOST="${TARGET#*@}"
+HOST="${HOST:-${TARGET#*@}}"   # 数据面地址可单独给：ffrdp 的对端地址只认数字 IPv4，TARGET 里的主机名由调用方解析后放这
+SSH_HOST="${TARGET#*@}"        # ssh 一侧仍按 TARGET 的原样主机名走（别名/端口/hosts 都交给 ssh 自己解析）
 BASE="$(basename "$BIN")"
 TAG="${BASE#test_ffrdp_}"; [ -n "$TAG" ] || TAG="$BASE"
 # REMOTE_BIN：远端用另一个二进制（本地仍用 $1）。用来做"两侧不同版本"的交叉对照，
@@ -347,11 +348,11 @@ client_logs_hint() {   # 第 1 个客户端**保持不带后缀**的日志名（
     fi
 }
 
-say "[1/6] 探路 $HOST:22"
+say "[1/6] 探路 $SSH_HOST:22"
 if [ "$DRY" = 1 ]; then
     say "      (DRY) 跳过"
-elif ! nc -z -w 6 "$HOST" 22; then
-    echo "✗ 连不上 $HOST:22 —— 是不是不在那个 AP 上，或服务器没开机？"; exit 3
+elif ! nc -z -w 6 "$SSH_HOST" 22; then
+    echo "✗ 连不上 $SSH_HOST:22 —— 是不是不在那个 AP 上，或服务器没开机？"; exit 3
 else
     say "      通"
 fi

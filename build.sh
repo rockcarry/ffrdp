@@ -158,13 +158,20 @@ echo "  pkg-config: ${PKG_CONFIG_PATH:-<default>}"
 # prefix / 模式 / host 变了就必须重配（configure 把 prefix 与 CFLAGS 固化进 Makefile，
 # libffrdp.pc 的 prefix 也是 configure 时替换的）
 STATE_FILE=$TOP/.build-state
-WANT_STATE="$ROOT|$MODE|$HOST_ARG"
+# 状态串必须带上 CFLAGS/工具链：只看 ROOT|MODE|HOST 会漏掉"同 host 下 dev↔ship"这种切换 ——
+# configure 只改 Makefile 里的编译选项，**不会让已编的对象失效**（源文件时间戳没变 ⇒ make 判定最新），
+# 于是 ship 档的 .o 被 dev 档直接复用。实测 2026-12-06：二进制里连 total_send 都没有，
+# 性能评测的 resend/rtts/吞吐全成 "-"，看着像"协议不工作"。
+WANT_STATE="$ROOT|$MODE|$HOST_ARG|$BASE_CFLAGS|${EXTRA_CFLAGS:-}|${TC:-}"
+NEED_CLEAN=0
 if [ "$FORCE_CONFIG" = 1 ] || [ ! -f Makefile ] || \
    [ -f "$STATE_FILE" -a "$(cat "$STATE_FILE")" != "$WANT_STATE" ]; then
+    [ -f Makefile ] && NEED_CLEAN=1   # 配置变了 ⇒ 旧对象一律作废（换档/换工具链都会改 CFLAGS）
     [ -f ./configure ] || ./autogen.sh
     ./configure --prefix="$ROOT" $HOST_ARG --enable-static --disable-shared
     echo "$WANT_STATE" > "$STATE_FILE"
 fi
+[ "$NEED_CLEAN" = 1 ] && make clean
 
 make -j"${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 

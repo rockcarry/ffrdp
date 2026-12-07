@@ -85,19 +85,44 @@ typedef struct {
 //  - "bind:127.0.0.1:1234", indicate bind address and port
 //  - "none": do not bind. A client endpoint wants this: the source port is then chosen by the kernel when
 //    the first frame goes out, which is what this project did before the transport owned the socket.
-//  - "p2p": 外部 fd 模式。不建 socket、不 bind，等 ffrdp_p2p_attach() 把已经打洞成功的 socket
-//    交进来（复用打洞时那个 fd 才能保住 NAT 映射：新开 socket = 换五元组 = 打洞白做）。
-//    注入前 send() 返回 -1（帧丢，协议自己重传），接收线程只等着被唤醒。
+// p2p 端点不用这里的任何一形：它由 lowlevel-p2p.c 另外实现（库托管数据面，不建 socket），
+// 参数是 ffp2p 的 key:value 串，入口见本文件末尾的 ffrdp_p2p_*。
 FFRDP_LOWLEVEL* ffrdp_udp_lowlevel_init(void *params, FFRDP_LOWLEVEL_CB callback, void *cbctx);
 
-// 外部 fd 注入（只对 params="p2p" 的端点有意义）。
-//  - fd 归调用方所有：本层不会 close 它，exit() 也不会；
-//  - filter 非 NULL 时，收到的包先交给它；返回非 0 = 已被上层消费（不当成 FFRDP 帧）。
-//    p2p 场景用它把 "FFP2" 保活包喂回 ffp2p，否则对端会在 dead_ms 后误判失联。
-//  - 可在运行中重复调用（重新打洞换了 fd 时），旧 fd 不会被关。
-//  返回 0 = 已接管，-1 = 参数错/不是 p2p 端点。
-typedef int (*FFRDP_LOWLEVEL_FLT)(void *user, uint8_t *buf, int len, const void *from);
-int ffrdp_udp_lowlevel_attach(void *fl, uintptr_t fd, FFRDP_LOWLEVEL_FLT filter, void *user);
+// ffrdp on ffp2p 的传输后端（**库托管数据面**）。它和 lowlevel-udp.c 实现同一个 FFRDP_LOWLEVEL
+// 接口，但两者互不依赖：本后端不建 socket、不接管 fd —— 发送交给 ffp2p_client_send()，接收来自库
+// 的 FFP2P_EVENT_DATA（打洞腿与中继腿对上层是同一份载荷，走哪条由库决定）。
+// 只在 configure 找到 libffp2p 的构建里存在（Makefile.am 的 HAVE_FFP2P），所以声明也用同一个开关
+// 挡着：没有 libffp2p 的构建看不见它们，也就不可能误用。
+#if FFRDP_WITH_FFP2P
+
+// 链路就绪回调：**跑在 p2p 后端自己的工作线程上**（与 RECV/TIMER 同一个线程，三者不会并发）。
+// peer_text 是库报的对端 "ip:port"；via_relay=1 表示这条链路是**中继腿**上报的。
+// 协议层只能在这一刻拿到对端地址 —— p2p 没有可配的地址，客户端的第一个 SYN 必须在这里发，
+// 而且必须在**这个线程**上发：库的回调线程里再调回库的 send 是重入。
+typedef void (*FFRDP_P2P_LINK_CB)(void *user, const char *peer_text, int via_relay);
+
+// params：ffp2p 的 key:value 串（local:/remote:/server:/relay:/relay_psk:/dual:/...），
+// 由 ffrdp.c 原样透传（ffrdp 不维护第二份词表）。
+// 返回的句柄**还没有开始建链**：调用方先把句柄挂到自己的上下文上，再 start()。两段式的唯一原因
+// 就是那个回调 —— 否则链路就绪可能早于句柄就位，协议层会在 NULL 低层上发 SYN。
+FFRDP_LOWLEVEL *ffrdp_p2p_lowlevel_init(const char *params, FFRDP_LOWLEVEL_CB callback, void *cbctx,
+                                        FFRDP_P2P_LINK_CB link_cb, void *link_user);
+int             ffrdp_p2p_lowlevel_start(FFRDP_LOWLEVEL *fl);
+
+// p2p 端点只有一个对端，而库交付的包**没有来源地址** —— 协议层却要一个来标识"这条连接是谁"
+// （服务端就是从它建立连接的）。所以两个方向共用这个固定值：它不是路由信息，真实地址由 libffp2p
+// 维护（打洞/中继、NAT 换端口都在库里面）。取 127.0.0.1:1 是为了在 dump 里一眼认出"这是 p2p 的
+// 合成地址"，而不是某个真的对端；真实对端地址看链路就绪那行日志。
+uint64_t        ffrdp_p2p_peer_addr(void);
+
+// 一个 ffrdp 帧（4 字节帧头 + mss [+ 2 字节 FEC 尾]）最多能有多大。
+// libffp2p 的业务载荷上限比以太网 MTU 小（明文 1400、帧层加密 1384），超了 ffp2p_client_send 只会
+// 返回 -1 —— 现场现象是"链路通了、一个字节都过不去"（协议侧只看到重传）⇒ 调用方必须用这个值把
+// mss 钳住，而不是等它失败。
+int ffrdp_p2p_mss_limit(const char *params);
+
+#endif
 
 #endif
 

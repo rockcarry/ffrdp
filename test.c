@@ -1071,6 +1071,7 @@ static void* peer_thread(void *param)
     pthread_t links[TEST_MAX_LINK];
     int live[TEST_MAX_LINK] = {0};  // 固定槽位：1 = 这一格有线程在跑（**不挪动** ⇒ link_arg.slot 永远对得上 ✓）
     int nlink = 0, i;
+    int init_fail = 0;   // 连续 ffrdp_init 失败次数（配置串写错这类永久性失败不能一直重试）
     // 本端的加密实例（同进程的 server/client 各一份：角色相反 ⇒ 方向密钥映射相反）
     TEST_CRYPTO cr;
     crypto_init(&cr, peer->is_server);
@@ -1094,6 +1095,19 @@ static void* peer_thread(void *param)
                 printf("%s ffrdp_init: %s\n", peer->name, params);   // 排查用：实际配置进日志 ✓
                 fflush(stdout);
                 ffrdp = ffrdp_init(params, on_event, &cr);   // cbctx = 本端的加密实例
+                /* 一直重试会把**永久性**失败伪装成"链路不好"：配置串里的地址解析不了时，
+                 * 这里每 100 ms 重来一轮（一轮评测上千次），摘要里只剩 0.00 MB/s 与"重连 N 次"。
+                 * 连续 3 次建不起来就直接退出：评测脚本按非零退出码判失败，比一串 0 可读。 */
+                if (!ffrdp) {
+                    if (++init_fail >= 3) {
+                        printf("<2> %s: ffrdp_init 连续 %d 次失败（最后一次参数: %s）⇒ 退出\n",
+                               peer->name, init_fail, params);
+                        fflush(stdout);
+                        exit(3);
+                    }
+                } else {
+                    init_fail = 0;
+                }
             }
             if (!ffrdp) { usleep(100 * 1000); continue; }
         }
@@ -1213,26 +1227,32 @@ int main(int argc, char *argv[])
         printf("  ⚠ the scheme must match the switch: --server= wants ffrdpsonffp2p:// (or ffrdps://),\n");
         printf("    --client= wants ffrdpconffp2p:// (or ffrdpc://) -- a mismatch is refused at startup.\n");
         printf("\n");
-        printf("    --server=\"ffrdpsonffp2p://local:uuid_srv,server:<signal>\"\n");
-        printf("    --client=\"ffrdpconffp2p://local:uuid_cli,remote:uuid_srv,server:<signal>\"\n");
+        printf("    --server=\"ffrdpsonffp2p://local:uuid_srv,server:<signal>,dtoken:<srv token>\"\n");
+        printf("    --client=\"ffrdpconffp2p://local:uuid_cli,remote:uuid_srv,server:<signal>,dtoken:<cli token>\"\n");
         printf("\n");
         printf("  <signal> is a host[:port] of the ffp2p signaling server (\"http://\" optional,\n");
         printf("  port 80 by default), e.g. server:ffp2p.nat100.top or server:127.0.0.1:8080.\n");
         printf("  the server role omits remote:, the client role must give it (it is the peer's\n");
-        printf("  uuid). more keys follow comma separated: mss:1200 (recommended - a full 1500\n");
+        printf("  uuid). local:<own uuid> may be omitted when dtoken: is given -- the library then\n");
+        printf("  asks the server for it once (one extra vnet.sync before the worker starts).\n");
+        printf("  more keys follow comma separated: mss:1200 (recommended - a full 1500\n");
         printf("  frame fragments over srflx), stun:host:port, bind:IP, port:N (fixed local UDP\n");
         printf("  port), i_debug:1 (ffp2p per-round log).\n");
         printf("\n");
         printf("  both uuids must already be registered on the signaling server (device.add), or\n");
         printf("  sync fails with 1004 unknown peer / 1005 quota full / 1007 peer offline.\n");
+        printf("  the URL must also carry dtoken:<token> (the token device.add returned for THAT\n");
+        printf("  uuid, one per end), otherwise sync fails with 1002 unauthorized.\n");
         printf("  punching needs seconds to tens of seconds: the \"not connected yet\" grace is\n");
         printf("  90 s in this mode, and the dump shows state connecting until it is through.\n");
         printf("\n");
         printf("  self test on one host (both roles at once, different uuids):\n");
-        printf("    ./test_ffrdp --server=\"ffrdpsonffp2p://local:a1,server:127.0.0.1:8080\" \\\n");
-        printf("                 --client=\"ffrdpconffp2p://local:b2,remote:a1,server:127.0.0.1:8080\"\n");
+        printf("    ./test_ffrdp --server=\"ffrdpsonffp2p://local:a1,server:127.0.0.1:8080,dtoken:<a1 tok>\" \\\n");
+        printf("                 --client=\"ffrdpconffp2p://local:b2,remote:a1,server:127.0.0.1:8080,dtoken:<b2 tok>\"\n");
         printf("  or run ./test_ffp2p.sh <this binary> [user@host] for the scripted smoke test\n");
-        printf("  (same host by default; with user@host the server side runs over ssh).\n");
+        printf("  (same host by default; with user@host the server side runs over ssh; the script\n");
+        printf("  takes the two tokens via LOCAL_DTOKEN / PEER_DTOKEN and the server via SIGNAL=\n");
+        printf("  host:port; dtoken: is inserted into the URLs it builds).\n");
         printf("\n");
         return 0;
     }
