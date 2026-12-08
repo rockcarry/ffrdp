@@ -126,7 +126,10 @@ ffrdps://0.0.0.0:8000,maxconn:16,handshake_ms:10000,idle_ms:5000,mss:1024,fec:0,
 **配套**：`*onffp2p://` 时本库向 ffp2p 注入 `i_sync_idle:10000` 与 `i_stabilize:15000`
 （用户显式给了就不注入）。后者是预热**上限**，与 ffp2p 的 `i_stabilize_probes=32`
 （40 ms 一个探活，200 ms RTT 约 7.7 s）配套 —— 判据是 `strstr("i_stabilize:")`，所以只配
-`i_stabilize_probes` 时上限仍会被补上（两个键必须成对生效）。预热的意义与实测数据见
+`i_stabilize_probes` 时上限仍会被补上（两个键必须成对生效）。**帧层加密同样默认开启**：没写
+`i_p2p_crypto` 就注入 `i_p2p_crypto:1`（libffp2p 的缺省是 0 = 明文），显式 `i_p2p_crypto:0`
+才关；两端必须一致。mss 上限随之从 1392（明文）收到 1376（加密），缺省 1464 会被钳到那里并打
+`<6> ffrdp: p2p 的 mss 由 X 收到 Y`。预热的意义与实测数据见
 ffp2p 仓库的 `docs/stun-punch.md` 5.1 与 `docs/data-plane-detach.md` 2.1。
 
 ## 六、接口清单与接线状态

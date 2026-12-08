@@ -37,8 +37,8 @@
 #  include <libffp2p/ffp2p.h>
 #endif
 
-/* libffp2p 的业务载荷上限：punch.h 的 PUNCH_MAX_PAYLOAD = 1400；帧层加密（i_p2p_crypto=1）
- * 时应用侧收到 FFP2_MAX_APP_PAYLOAD = 1400 - 16 = 1384。
+/* libffp2p 的业务载荷上限：punch.h 的 PUNCH_MAX_PAYLOAD = 1400；帧层加密（i_p2p_crypto=1，
+ * **本后端默认开启**）时应用侧收到 FFP2_MAX_APP_PAYLOAD = 1400 - 16 = 1384。
  * 刻意**不 include punch.h**（那是私有头，换个 SDK 布局就编不过）：数值变了这里跟着改，
  * 而钳制点会打一行日志，现场立刻能看出两端用的上限。 */
 #define P2P_PAYLOAD_MAX        1400
@@ -51,6 +51,40 @@
 #define P2P_RX_SLOTS 64
 
 #define P2P_PEER_TEXT_MAX 32
+
+/* i_p2p_crypto 的取值：返回指向值（冒号之后）的指针，没写这个键返回 NULL。
+ *
+ * 按 ',' 切 token、键名**整体**比较，不用 strstr 子串匹配：后者会让 "i_p2p_crypto:10" 之类也
+ * 命中；而少了 i_ 前缀的 "p2p_crypto:1" 库根本不认（落到未知键），只按"出现过 p2p_crypto"
+ * 判断就会出现"mss 按加密收窄、线上仍是明文"这种自相矛盾。多个同名键以**最后**一个为准 ——
+ * 与库 parse_params 的顺序覆盖行为一致。 */
+static const char *p2p_crypto_value(const char *params)
+{
+    const char *p   = params;
+    const char *val = NULL;
+
+    if (!params) return NULL;
+    while (*p) {
+        const char *end;
+        size_t      n;
+
+        while (*p == ' ' || *p == ',') p++;  // 串首与空 token（"a,,b"）都跳过
+        if (!*p) break;
+        end = strchr(p, ',');
+        if (!end) end = p + strlen(p);
+        n = (size_t)(end - p);
+        if (n >= 13 && memcmp(p, "i_p2p_crypto:", 13) == 0) val = p + 13;
+        p = (*end) ? end + 1 : end;
+    }
+    return val;
+}
+
+/* 帧层加密的有效开关：**缺省 = 开** —— 库自己的缺省是 0（FFP2 明文帧），产品侧要反过来。 */
+static int p2p_crypto_on(const char *params)
+{
+    const char *v = p2p_crypto_value(params);
+    return (!v || atoi(v) != 0);
+}
 
 enum { P2P_MSG_DATA = 0, P2P_MSG_LINK = 1 };
 
@@ -460,6 +494,14 @@ int ffrdp_p2p_lowlevel_start(FFRDP_LOWLEVEL *fl)
         if (!strstr(params, "i_stabilize:") && n + 26 < sizeof(params))
             snprintf(params + n, sizeof(params) - n, ",i_stabilize:15000");
     }
+    /* 帧层加密**默认开**：库自己的缺省是 0（FFP2 明文帧），产品侧要"不给就加密"。
+     * 只补"没显式给"的 1 —— 写了 i_p2p_crypto:0 就完全听用户的（但两端必须一致：一端开
+     * 一端关，收侧按模式不符把整帧丢掉，现象照样是一个字节都过不去）。 */
+    {   size_t n = strlen(params);
+
+        if (!p2p_crypto_value(params) && n + 18 < sizeof(params))
+            snprintf(params + n, sizeof(params) - n, ",i_p2p_crypto:1");
+    }
     // 先起本层线程（唤醒 socket 与队列的另一端都在它手里），再建链 ⇒ 库的第一批事件就有人收。
     module_thread_set_state(&p->mthread, 1);
     p->p2p = ffp2p_client_init((void*)params, ffrdp_p2p_event, p);
@@ -470,7 +512,8 @@ int ffrdp_p2p_lowlevel_start(FFRDP_LOWLEVEL *fl)
         p->p2p = NULL;
         return -1;
     }
-    printf("<6> ffrdp: p2p 已启动（%s）\n", params);
+    printf("<6> ffrdp: p2p 已启动（%s），帧层加密%s\n", params,
+           p2p_crypto_on(params) ? "开" : "关（i_p2p_crypto:0）");
     fflush(stdout);
     return 0;
 }
@@ -478,8 +521,11 @@ int ffrdp_p2p_lowlevel_start(FFRDP_LOWLEVEL *fl)
 int ffrdp_p2p_mss_limit(const char *params)
 {
     int payload = P2P_PAYLOAD_MAX;
-    // 帧层加密把应用侧上限收到 1384（FFP2 的头与 tag 占 16 字节）；其余情况是 1400。
-    if (params && strstr(params, "p2p_crypto:1")) payload = P2P_PAYLOAD_MAX_CRYPTO;
+
+    /* 帧层加密**默认开**（见 ffrdp_p2p_lowlevel_start）：应用侧上限收到 1384（FFP2 的头与
+     * tag 占 16 字节），只有显式 i_p2p_crypto:0 才回到 1400。两处口径必须与 start 的注入
+     * 完全一致：按明文放宽、实际却加密 ⇒ 每帧都超过库上限，send 恒 -1，一个字节都过不去。 */
+    if (p2p_crypto_on(params)) payload = P2P_PAYLOAD_MAX_CRYPTO;
     return (payload - P2P_FRAME_RESERVE) & ~3;
 }
 
