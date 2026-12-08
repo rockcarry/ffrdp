@@ -27,11 +27,11 @@ AM_PROG_AR
 LT_INIT
 PKG_PROG_PKG_CONFIG
 
-# ------------------------------------------------------------------
+# ----------------------------------------------------------------------------
 # 目标平台（由 --host 决定；交叉编译时 build.sh 从 envsetup.sh 取 BUILD_HOST）
 # socket.c / utils.c / lowlevel-udp.c 的 Linux 实现被 #ifdef LINUX 挡着，
 # mingw 那一支不需要它 —— 这里统一定义，省掉手写 -DLINUX。
-# ------------------------------------------------------------------
+# ----------------------------------------------------------------------------
 AC_CANONICAL_HOST
 case $host_os in
     *mingw* | *cygwin* | *msys*) win32="yes" ;;
@@ -43,12 +43,12 @@ AM_CONDITIONAL([LINUX], [test "x$linux" = "xyes"])
 AC_SEARCH_LIBS([pthread_create], [pthread], [],
     [AC_MSG_WARN([pthread not found: ffrdp 的工作线程需要线程支持])])
 
-# ------------------------------------------------------------------
-# 可选后端：ffp2p 打洞（ffrdpsonffp2p:// / ffrdpconffp2p://）
-# 有 libffp2p.pc 就编进去，没有就只是不支持这两个 scheme —— UDP 路径零影响。
+# -----------------------------------------------------------------------------
+# 可选后端：ffp2p 打洞（ffrdponffp2p://，authority 里 @ 前是对端 uuid 即客户端）
+# 有 libffp2p.pc 就编进去，没有就只是不支持这个 scheme —— UDP 路径零影响。
 # 交叉编译时 pkg-config 常常只认宿主库 ⇒ 直接给 FFP2P_CFLAGS / FFP2P_LIBS
 # 也能使能（见 build.sh 的说明）。
-# ------------------------------------------------------------------
+# -----------------------------------------------------------------------------
 have_ffp2p="no"
 if test -n "${FFP2P_LIBS:-}"; then
     # 显式给库：不依赖 pkg-config（交叉编译常用）

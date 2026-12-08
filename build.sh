@@ -31,7 +31,7 @@
 #           <root>/lib/pkgconfig/libffrdp.pc
 #
 # p2p 后端：configure 时自动检测 libffp2p.pc（或显式 FFP2P_LIBS），
-#           有就编进 ffrdpsonffp2p:// / ffrdpconffp2p://，没有就只少了这两个 scheme。
+#           有就编进 ffrdponffp2p://（@ 定角色），没有就只少了这个 scheme。
 set -e
 cd "$(dirname "$0")"
 TOP=$PWD

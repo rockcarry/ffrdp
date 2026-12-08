@@ -102,13 +102,25 @@ FFRDP_LOWLEVEL* ffrdp_udp_lowlevel_init(void *params, FFRDP_LOWLEVEL_CB callback
 // 而且必须在**这个线程**上发：库的回调线程里再调回库的 send 是重入。
 typedef void (*FFRDP_P2P_LINK_CB)(void *user, const char *peer_text, int via_relay);
 
-// params：ffp2p 的 key:value 串（local:/remote:/server:/relay:/relay_psk:/dual:/...），
+// params：ffp2p 的 key:value 串（local:/remote:/server:/dtoken:/relay:/relay_psk:/dual:/...），
 // 由 ffrdp.c 原样透传（ffrdp 不维护第二份词表）。
 // 返回的句柄**还没有开始建链**：调用方先把句柄挂到自己的上下文上，再 start()。两段式的唯一原因
 // 就是那个回调 —— 否则链路就绪可能早于句柄就位，协议层会在 NULL 低层上发 SYN。
+// ffrdp 的 start 不在 init 里做：由 ffrdp_set("i_state","1")（或 "4"/"5" 重启）触发，
+// 这样 dtoken 可以先 set 再起链。
 FFRDP_LOWLEVEL *ffrdp_p2p_lowlevel_init(const char *params, FFRDP_LOWLEVEL_CB callback, void *cbctx,
                                         FFRDP_P2P_LINK_CB link_cb, void *link_user);
 int             ffrdp_p2p_lowlevel_start(FFRDP_LOWLEVEL *fl);
+
+// 运行期控制（i_state 重启用）：
+//  · set_dtoken：记下 ffrdp_set("dtoken") 下发的设备凭证，**下一次 start() 才用**（不自动重启）。
+//    传空串/NULL = 清掉；设了就以它为准，覆盖 params 里的 s_dtoken:。
+//  · stop：拆链并 join 本层线程、关掉库实例，但**保留对象**，可以再 start()。
+//    对没启动过的句柄返回 0。不能在它自己的回调里调（那里 join 自己）。
+//  · running：1 = 已建链（start 成功且尚未 stop）。
+int             ffrdp_p2p_lowlevel_set_dtoken(FFRDP_LOWLEVEL *fl, const char *token);
+int             ffrdp_p2p_lowlevel_stop(FFRDP_LOWLEVEL *fl);
+int             ffrdp_p2p_lowlevel_running(FFRDP_LOWLEVEL *fl);
 
 // p2p 端点只有一个对端，而库交付的包**没有来源地址** —— 协议层却要一个来标识"这条连接是谁"
 // （服务端就是从它建立连接的）。所以两个方向共用这个固定值：它不是路由信息，真实地址由 libffp2p

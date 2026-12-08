@@ -62,11 +62,16 @@ static char client_cnnt_ip[32] = "127.0.0.1";
 static int  server_bind_port   = 8000;
 static int  client_cnnt_port   = 8000;
 // --server=/--client= 的值里含 "://" 时，整串当成**完整 URL** 原样交给 ffrdp_init：
-//   --server="ffrdpsonffp2p://local:uuid_a,server:ffp2p.nat100.top"
-//   --client="ffrdpconffp2p://local:uuid_b,remote:uuid_a,server:ffp2p.nat100.top"
+//   --server="ffrdponffp2p://ffp2p.nat100.top,local:uuid_a"
+//   --client="ffrdponffp2p://uuid_a@ffp2p.nat100.top,local:uuid_b"
 // p2p 下没有 ip:port 可拆，所以这两条走独立缓冲（ip/port 保持默认，只用于打印）。
 static char server_url[512] = "";
 static char client_url[512] = "";
+// --dtoken=<token>：p2p 的设备凭证，**不进 URL** —— init 之后用 ffrdp_set(ctx,"dtoken",tok)
+// 下发，再 set("i_state","1") 起链（init 只创建、不建链）。单端进程（--server 或 --client
+// 只给一条）用它最直接；同机双端自测时两端会共用这一个 token，请改用 URL 里的逗号键
+// （...,dtoken:<各自 token>），库按同名键"最后一个为准"，URL 里的照样生效。
+static char g_dtoken[128] = "";
 // 任一 URL 带 "://" ⇒ p2p 模式：建链要等打洞（秒级到几十秒），"还没连上"的宽限期不能再用 5 s
 static int  g_p2p_mode = 0;
 
@@ -81,12 +86,18 @@ static int url_check_role(const char *url, int want_server)
     int srv;
 
     if (!url || !url[0]) return 0;  // 没给 URL（ip:port 或该角色未启用）⇒ 无需校验
-    if      (strncmp(url, "ffrdpsonffp2p://", 16) == 0) srv = 1;
-    else if (strncmp(url, "ffrdpconffp2p://", 16) == 0) srv = 0;
+    if (strncmp(url, "ffrdponffp2p://", 15) == 0) {
+        // p2p 的角色在 URL 里：authority 里 @ 前是对端 uuid ⇒ 客户端；没有 @ ⇒ 服务端。
+        // @ 只有落在 authority（第一个 ',' 之前）才算。
+        const char *auth = url + 15;
+        const char *end  = strchr(auth, ',');
+        const char *at   = strchr(auth, '@');
+        srv = (at && (!end || at < end)) ? 0 : 1;
+    }
     else if (strncmp(url, "ffrdps://",         9) == 0) srv = 1;
     else if (strncmp(url, "ffrdpc://",         9) == 0) srv = 0;
     else {
-        printf("✗ %s\n  scheme 不认识：只认 ffrdps:// ffrdpc:// ffrdpsonffp2p:// ffrdpconffp2p://\n", url);
+        printf("✗ %s\n  scheme 不认识：只认 ffrdps:// ffrdpc:// ffrdponffp2p://\n", url);
         return -1;
     }
     if (srv != (want_server ? 1 : 0)) {
@@ -95,8 +106,24 @@ static int url_check_role(const char *url, int want_server)
         printf("  scheme 决定协议层角色（谁发 SYN、谁等 SYN），开关决定应用层角色；\n"
                "  不一致时本侧会同时按两个角色跑，握手永远走不完（现象：链路就绪但一条 status 都没有）。\n");
         printf("  正解：--%s=%s\n", want_server ? "server" : "client",
-               want_server ? "ffrdpsonffp2p://local:<uuid>,server:<signal>"
-                           : "ffrdpconffp2p://local:<uuid>,remote:<uuid_srv>,server:<signal>");
+               want_server ? "ffrdponffp2p://<signal>,local:<uuid>"
+                           : "ffrdponffp2p://<uuid_srv>@<signal>,local:<uuid>");
+        return -1;
+    }
+    return 0;
+}
+
+// p2p 实例：init 只创建、不建链 ⇒ 凭证与起链都走 ffrdp_set（URL 里不写 dtoken）。
+// 返回 0 = 已起链 / 这个 URL 不是 p2p（不归它管）；-1 = set 失败（已打印）。
+static int p2p_start_by_set(void *ffrdp, const char *url, const char *name)
+{
+    if (!url || strncmp(url, "ffrdponffp2p://", 15) != 0) return 0;
+    if (g_dtoken[0] && ffrdp_set(ffrdp, "dtoken", g_dtoken) != 0) {
+        printf("<2> %s: ffrdp_set(dtoken) 失败\n", name);
+        return -1;
+    }
+    if (ffrdp_set(ffrdp, "i_state", "1") != 0) {
+        printf("<2> %s: ffrdp_set(i_state=1) 起链失败\n", name);
         return -1;
     }
     return 0;
@@ -1095,6 +1122,12 @@ static void* peer_thread(void *param)
                 printf("%s ffrdp_init: %s\n", peer->name, params);   // 排查用：实际配置进日志 ✓
                 fflush(stdout);
                 ffrdp = ffrdp_init(params, on_event, &cr);   // cbctx = 本端的加密实例
+                /* p2p 的 init 只创建、不建链：凭证与起链都走 ffrdp_set（--dtoken= 不拼回 URL）。
+                 * set 失败按 init 失败处理 —— 否则 link_loop 会等一条永远不会来的链路。 */
+                if (ffrdp && p2p_start_by_set(ffrdp, params, peer->name) != 0) {
+                    ffrdp_exit(ffrdp);
+                    ffrdp = NULL;
+                }
                 /* 一直重试会把**永久性**失败伪装成"链路不好"：配置串里的地址解析不了时，
                  * 这里每 100 ms 重来一轮（一轮评测上千次），摘要里只剩 0.00 MB/s 与"重连 N 次"。
                  * 连续 3 次建不起来就直接退出：评测脚本按非零退出码判失败，比一串 0 可读。 */
@@ -1222,33 +1255,42 @@ int main(int argc, char *argv[])
         printf("  printed every 10 s.\n");
         printf("\n");
         printf("  -- ffrdp over ffp2p (NAT traversal) --\n");
-        printf("  the two p2p schemes take a full URL instead of ip:port, so --server=/--client=\n");
-        printf("  becomes a parameter list (needs a build with libffp2p, FFRDP_WITH_FFP2P=1):\n");
-        printf("  ⚠ the scheme must match the switch: --server= wants ffrdpsonffp2p:// (or ffrdps://),\n");
-        printf("    --client= wants ffrdpconffp2p:// (or ffrdpc://) -- a mismatch is refused at startup.\n");
+        printf("  the p2p URL takes the place of ip:port, so --server=/--client= becomes a\n");
+        printf("  parameter list (needs a build with libffp2p, FFRDP_WITH_FFP2P=1):\n");
+        printf("  ffrdponffp2p://<signal>          = server (no '@')\n");
+        printf("  ffrdponffp2p://<uuid>@<signal>   = client ('<uuid>' is the PEER's uuid)\n");
+        printf("  ⚠ the role comes from the URL, so it must match the switch -- a mismatch is\n");
+        printf("    refused at startup (--server= wants no '@', --client= wants one).\n");
         printf("\n");
-        printf("    --server=\"ffrdpsonffp2p://local:uuid_srv,server:<signal>,dtoken:<srv token>\"\n");
-        printf("    --client=\"ffrdpconffp2p://local:uuid_cli,remote:uuid_srv,server:<signal>,dtoken:<cli token>\"\n");
+        printf("    --server=ffrdponffp2p://<signal> --dtoken=<srv token>\n");
+        printf("    --client=ffrdponffp2p://<uuid_srv>@<signal> --dtoken=<cli token>\n");
+        printf("  --dtoken= never goes into the URL: after ffrdp_init it is handed over with\n");
+        printf("  ffrdp_set(ctx, \"dtoken\", tok), then the link is started with\n");
+        printf("  ffrdp_set(ctx, \"i_state\", \"1\") -- p2p init only creates, it does not connect.\n");
         printf("\n");
-        printf("  <signal> is a host[:port] of the ffp2p signaling server (\"http://\" optional,\n");
-        printf("  port 80 by default), e.g. server:ffp2p.nat100.top or server:127.0.0.1:8080.\n");
-        printf("  the server role omits remote:, the client role must give it (it is the peer's\n");
-        printf("  uuid). local:<own uuid> may be omitted when dtoken: is given -- the library then\n");
-        printf("  asks the server for it once (one extra vnet.sync before the worker starts).\n");
+        printf("  <signal> is the signaling host[:port]; the scheme may be omitted and then\n");
+        printf("  defaults to https (port 443). Plaintext must be explicit: http://host[:port]\n");
+        printf("  (port 80). e.g. ffp2p.nat100.top, 127.0.0.1:8080 (= https),\n");
+        printf("  http://127.0.0.1:8080 (= plain). local:<own uuid> may be\n");
+        printf("  omitted when dtoken: is given -- the library asks the server for it once\n");
+        printf("  (one extra vnet.sync before the worker starts).\n");
+        printf("  (product code: the same two ffrdp_set calls; --dtoken= is just a shortcut\n");
+        printf("  so the token does not have to be typed into the URL on the command line.)\n");
         printf("  more keys follow comma separated: mss:1200 (recommended - a full 1500\n");
-        printf("  frame fragments over srflx), stun:host:port, bind:IP, port:N (fixed local UDP\n");
-        printf("  port), i_debug:1 (ffp2p per-round log).\n");
+        printf("  frame fragments over srflx), local:<own uuid>, stun:host:port, bind:IP,\n");
+        printf("  port:N (fixed local UDP port), i_debug:1 (ffp2p per-round log).\n");
         printf("\n");
         printf("  both uuids must already be registered on the signaling server (device.add), or\n");
         printf("  sync fails with 1004 unknown peer / 1005 quota full / 1007 peer offline.\n");
-        printf("  the URL must also carry dtoken:<token> (the token device.add returned for THAT\n");
-        printf("  uuid, one per end), otherwise sync fails with 1002 unauthorized.\n");
+        printf("  each end also needs its dtoken (the token device.add returned for THAT uuid),\n");
+        printf("  otherwise sync fails with 1002 unauthorized.\n");
         printf("  punching needs seconds to tens of seconds: the \"not connected yet\" grace is\n");
         printf("  90 s in this mode, and the dump shows state connecting until it is through.\n");
         printf("\n");
-        printf("  self test on one host (both roles at once, different uuids):\n");
-        printf("    ./test_ffrdp --server=\"ffrdpsonffp2p://local:a1,server:127.0.0.1:8080,dtoken:<a1 tok>\" \\\n");
-        printf("                 --client=\"ffrdpconffp2p://local:b2,remote:a1,server:127.0.0.1:8080,dtoken:<b2 tok>\"\n");
+        printf("  self test on one host (both roles at once, different uuids; a single\n");
+        printf("  --dtoken= would be shared by both ends, so give each end its own comma key):\n");
+        printf("    ./test_ffrdp --server=\"ffrdponffp2p://http://127.0.0.1:8080,local:a1,dtoken:<a1 tok>\" \\\n");
+        printf("                 --client=\"ffrdponffp2p://a1@http://127.0.0.1:8080,local:b2,dtoken:<b2 tok>\"\n");
         printf("  or run ./test_ffp2p.sh <this binary> [user@host] for the scripted smoke test\n");
         printf("  (same host by default; with user@host the server side runs over ssh; the script\n");
         printf("  takes the two tokens via LOCAL_DTOKEN / PEER_DTOKEN and the server via SIGNAL=\n");
@@ -1261,7 +1303,7 @@ int main(int argc, char *argv[])
         if (strstr(argv[i], "--server=") == argv[i]) {
             server_en = 1;
             if (strcmp(argv[i] + 9, "") != 0) {
-                // 含 "://" ⇒ 完整 URL（如 ffrdpsonffp2p://local:...）：不拆 ip:port，原样用
+                // 含 "://" ⇒ 完整 URL（如 ffrdponffp2p://<uuid>@host,...）：不拆 ip:port，原样用
                 if (strstr(argv[i] + 9, "://")) snprintf(server_url, sizeof(server_url), "%s", argv[i] + 9);
                 // snprintf 而不是 strncpy：源串可能比目标长 ⇒ strncpy 会填满 32 字节而不留结尾的 0（-O2 下 -Wstringop-truncation 拦下 ✓）。
                 else snprintf(server_bind_ip, sizeof(server_bind_ip), "%s", argv[i] + 9);
@@ -1289,6 +1331,10 @@ int main(int argc, char *argv[])
         } else if (strstr(argv[i], "--dump_ms=") == argv[i]) {
             g_dump_ms = atoi(argv[i] + 10);
             if (g_dump_ms < 100) g_dump_ms = 100;   // 再小就是自残：一次 dump 要遍历全表 ✗
+        } else if (strstr(argv[i], "--dtoken=") == argv[i]) {
+            // p2p 专用：init 之后用 ffrdp_set(ctx,"dtoken",tok) 下发，**不拼进 URL**。
+            // 同机双端自测时两端共用这一个 token，要各给各的请写 URL 里的逗号键。
+            snprintf(g_dtoken, sizeof(g_dtoken), "%s", argv[i] + 9);
         } else if (strstr(argv[i], "--key=") == argv[i]) {
             if (key_parse_hex(argv[i] + 6, g_key) != 0) {
                 printf("✗ --key= must be 64 hex chars (32 bytes); encryption stays off\n");
@@ -1311,6 +1357,14 @@ int main(int argc, char *argv[])
 
     strtok_r(server_bind_ip, ":", &str); if (str && *str) server_bind_port = atoi(str);
     strtok_r(client_cnnt_ip, ":", &str); if (str && *str) client_cnnt_port = atoi(str);
+    {   // --dtoken= 只对 p2p 有意义：至少一条 URL 得是 ffrdponffp2p://（真正下发在 peer_thread）
+        if (g_dtoken[0] &&
+            strncmp(server_url, "ffrdponffp2p://", 15) != 0 &&
+            strncmp(client_url, "ffrdponffp2p://", 15) != 0) {
+            printf("✗ --dtoken= 只用于 ffrdponffp2p:// ；--server=/--client= 里没有 p2p URL\n");
+            return 1;
+        }
+    }
     g_p2p_mode = (server_url[0] || client_url[0]) ? 1 : 0;   // 影响"还没连上"的宽限期（见 peer_connect_get）
     // 参数合法性：URL 的 scheme 与 --server/--client 必须同角色（见 url_check_role 的注释）。
     // 这里直接退出：角色错位的进程只会白跑一轮、还留下一份看着"哪儿都对"的日志。

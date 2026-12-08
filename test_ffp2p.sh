@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test_ffp2p.sh —— ffrdp over ffp2p（ffrdpsonffp2p:// / ffrdpconffp2p://）一键测试
+# test_ffp2p.sh —— ffrdp over ffp2p（ffrdponffp2p://，@ 前是对端 uuid）一键测试
 #
 #   用法:
 #     ./test_ffp2p.sh <二进制>                  # 同机双进程（最省事的冒烟，2 分钟出结论）
@@ -19,7 +19,7 @@
 #     PEER_DTOKEN=<设备 token>  服务端用自己那台设备的 token。**不给会 sync failed: 1002**
 #                               （这一版信令对 sync 强制设备身份）。取法见下。
 #     PEER_UUID=ffrdp-p2p-srv   对端 uuid（服务端模式=本端 uuid，客户端模式=remote），同样要已存在
-#     SIGNAL=ffp2p.nat100.top   信令服务器（http:// 由程序补）
+#     SIGNAL=ffp2p.nat100.top   信令服务器（不写 scheme 默认 https；本机明文测试写 http://host:port）
 #     MSS=1200                  给 URL 追加 mss（p2p 走 srflx 时整帧 1500 容易分片）；MSS= 空串则不追加
 #     STUN=...                  显式 stun（默认由服务器下发）
 #     DEBUG=1                   追加 i_debug:1（ffp2p 逐轮日志，排障用）
@@ -43,7 +43,8 @@
 #     TOK=$(curl -s -X POST -H 'Content-Type: application/json' -d '{"name":"admin","passwd":"admin"}' "$API?action=login" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["token"])')
 #     LOCAL_DTOKEN=$(curl -s -X POST -H 'Content-Type: application/json' -d '{"uuid":"ffrdp-p2p-cli","name":"cli"}' "$API?action=device.add&token=$TOK" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["token"])')
 #     PEER_DTOKEN=$(curl -s -X POST -H 'Content-Type: application/json' -d '{"uuid":"ffrdp-p2p-srv","name":"srv"}' "$API?action=device.add&token=$TOK" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["token"])')
-#     SIGNAL=127.0.0.1:18090 LOCAL_DTOKEN=$LOCAL_DTOKEN PEER_DTOKEN=$PEER_DTOKEN ./test_ffp2p.sh ./test_ffrdp
+#     SIGNAL=http://127.0.0.1:18090 LOCAL_DTOKEN=$LOCAL_DTOKEN PEER_DTOKEN=$PEER_DTOKEN ./test_ffp2p.sh ./test_ffrdp
+#       （自建 ffp2p-server 是明文 http，scheme 必须显式写；不写会被当成 https）
 #
 #   退出码: 0 = established 过；1 = 没通；2 = 参数/环境问题
 set -u
@@ -78,18 +79,21 @@ case "$MODE" in local|remote|server|client) ;; *) echo "✗ MODE 只能是 local
 mkdir -p "$LOGDIR"
 
 # ── URL ───────────────────────────────────────────────────────────────────────
-# 服务端不写 remote（被动等对端来建链）；客户端必须写 remote。
+# 角色由 authority 里的 @ 决定：服务端没有 @；客户端在 @ 前写**对端** uuid。
+# local:<本机 uuid> 仍作为逗号键透传（给了 dtoken 时库也能自己反查，这里显式给更省一次 sync）。
 url_of() {
     local u dt
     if [ "$1" = server ]; then
-        u="ffrdpsonffp2p://local:${PEER_UUID},server:${SIGNAL}"
+        u="ffrdponffp2p://${SIGNAL},local:${PEER_UUID}"
         dt="${PEER_DTOKEN:-}"
     else
-        u="ffrdpconffp2p://local:${LOCAL_UUID},remote:${PEER_UUID},server:${SIGNAL}"
+        u="ffrdponffp2p://${PEER_UUID}@${SIGNAL},local:${LOCAL_UUID}"
         dt="${LOCAL_DTOKEN:-}"
     fi
     # dtoken 是设备身份凭证：**不带它 sync 会回 1002 unauthorized**（这一版信令强制）。
     # 从管理口 device.add 拿：curl … '?action=device.add&token=<管理员 token>'.
+    # 产品代码应把 dtoken 留在 URL 外（ffrdp_set("dtoken", tok) + set("i_state","1") 起链）；
+    # 这里是测试脚本，写进 URL 只为省一个命令行参数（库原样透传，不做特殊处理）。
     [ -n "$dt" ] && u="${u},dtoken:${dt}"
     [ -n "$MSS" ]     && u="${u},mss:${MSS}"
     [ -n "$STUN" ]    && u="${u},stun:${STUN}"

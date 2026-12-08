@@ -104,6 +104,13 @@ typedef long (*FFRDP_CALLBACK)(void *cbctx, const FFRDP_EVENT *ev);
 //                                                 v2 的 init 没有位置参数，所以进了配置串）
 //        ⚠️ `fec:N`（N>0）需要**编译期** FFRDP_FEC_ENABLE=1（ffrdp.c ✓）：关掉时它被忽略并提示一次 ✓；
 //           关掉是默认 —— 那时收发两个 1.5 KB 的 FEC 缓冲不存在 ⇒ 连接结构体 3400 → 404 B ✓。
+//   "ffrdponffp2p://<信令主机>[:端口]"              p2p 服务器（没有 @）
+//   "ffrdponffp2p://<对端 uuid>@<信令主机>[:端口]"  p2p 客户端（@ 前是**对端** uuid）
+//        p2p 的 authority 之后可接 ",key:value..."：ffrdp 自己的键（maxconn/mss/idle_ms/...）
+//        照旧，其余透传给 ffp2p（local:/server:/stun:/i_*/s_* ...）。dtoken **不进 URL** ——
+//        用 ffrdp_set(ctxt, "dtoken", ...) 下发，或直接写进 params。
+//        ⚠️ p2p 实例**只创建、不建链**：init 返回后必须再 ffrdp_set(ctxt, "i_state", "1") 起链
+//           （换凭证用 "4"/"5" 重启）。这样 token 晚于 init 拿到也不必先"无凭证连一次"。
 // 解析失败 ⇒ 返回 NULL，原因打印出来（用户从输出判断）。
 void* ffrdp_init (void *params, FFRDP_CALLBACK callback, void *cbctx);
 void  ffrdp_exit (void *ctxt);              // 关掉全部连接并释放（内部会 join 传输层线程）
@@ -123,6 +130,17 @@ void  ffrdp_dump (void *ctxt, int conn, int clearhistory);  // conn < 0 = 总状
 
 int   ffrdp_isdead(void *ctxt, int conn);  // 诊断用：**这条连接**是否已被判定失联 ✓
                                            //   返回：1 = 失联（句柄指向已关闭的连接也算 ✓）/ 0 = 活着 / -1 = 参数错
+
+/* ffrdp_set：运行期设置，只对 *onffp2p:// 实例有效（其它返回 FFRDP_EINVAL）。
+ *   key = "dtoken"（或 "s_dtoken"）：val 是设备 token（空串 = 清掉）。**只记下来，不自动重启**；
+ *         下一次 p2p 后端起链时才用它 —— 通常在 init 之后先 set 它、再 set("i_state","1") 起链。
+ *   key = "i_state"：0 = 停 p2p 后端（拆链，对象保留）；1 = 启（已在跑则什么也不做）——
+ *         **p2p 实例 init 不再自动建链，这是起链的唯一入口**；4 / 5 = 重启（换凭证用，
+ *         与 module_thread 的 i_state 语义一致）。
+ *         客户端重启会把主连接打回 HS_NONE，链路就绪后重新握手；服务端旧连接靠 keepalive 回收。
+ *   返回 0 = OK / FFRDP_EINVAL。
+ */
+int   ffrdp_set(void *ctxt, char *key, char *val);
 
 /* ffrdp_close：**主动**关一条连接（v2 新增 ✓）。
  *   返回：0 = 已开始关闭 ✓；-1 = 参数错 / 句柄无效（含已经关掉的 ✓）。

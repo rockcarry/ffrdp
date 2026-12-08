@@ -33,6 +33,44 @@ ffrdps://0.0.0.0:8000,maxconn:16,handshake_ms:10000,idle_ms:5000,mss:1024,fec:0,
 - 解析失败 ⇒ `ffrdp_init` 返回 `NULL` ✓，**原因打在 log 里** ✓（用户从 log 判断 ✓）；成功后 dump 会打印解析结果 ✓。
 - ⚠️ **`hs` 默认是 1** ✓：v2 默认不与 v1.2.x 互通 ✗；要跟 v1 对测/互通，必须显式写 `hs:0` ✓。
 
+### 2.1 p2p（ffrdp on ffp2p）的 URL
+
+只有一个 scheme：`ffrdponffp2p://`（旧的 `ffrdpsonffp2p://` / `ffrdpconffp2p://` 已删除）。
+
+```
+ffrdponffp2p:// [ <对端 uuid> "@" ] <信令主机> [ ":" 端口 ] [ "," key ":" value ]...
+```
+
+| URL | 角色 |
+|---|---|
+| `ffrdponffp2p://ffp2p.nat100.top` | 服务端（没有 `@`，等 SYN） |
+| `ffrdponffp2p://9144ad4b7f24d6d7@ffp2p.nat100.top` | 客户端（`@` 前是**对端** uuid，主动发 SYN） |
+
+- 角色由 `@` 决定，**不再由 scheme 区分**；应用层的 `--server` / `--client` 必须与它一致。
+- 信令主机只写名字时补 `https://`（**不写 scheme 就是 https**）；要明文必须显式写 `http://`。
+  端口按 scheme 走，缺省 443 / 80（要 8080 就写 `host:8080`，如 `https://host:8080`）。
+- 逗号之后的键：ffrdp 自己的（`maxconn` / `mss` / `hs` / `idle_ms` …）照旧，其余透传给 ffp2p
+  （`local:` / `stun:` / `relay:` / `i_*` / `s_*`）。`server:` 由 authority 生成，不用再写。
+- **中继腿默认先开**：params 里有 `dtoken:`（或 `ffrdp_set` 下发过凭证）时补 `i_relay_auto:1`
+  （按凭证向控制面取中继地址/密钥；显式写了 `relay:` 就不补），并补 `i_dual:1` —— 控制面配了
+  中继服务器就"中继先通、直连随后接管"，没配则不生效。要改回"打洞失败才兜底"或关掉，显式写
+  `i_dual:0` / `i_relay_auto:0` / `i_relay_enable:0`。
+- 信令地址一般不必写 scheme（**不写就是 https**，写 `ffrdponffp2p://p2p.example.com` 即可）：中继密钥
+  由控制面下发。authority 里套一层 `https://`（`ffrdponffp2p://https://host`）或加逗号键
+  `,server:https://host` 是历史写法，能用但不必再写。`http://` 属于显式降级，会让密钥走明文
+  （启动日志会打 `relay psk fetched over plaintext HTTP`）。
+- **p2p 实例 init 只创建、不建链**：`ffrdp_init()` 返回后必须再 `ffrdp_set(ctx, "i_state", "1")`
+  才起链（换凭证用 `"4"` 重启）。先 set 凭证再起链，就不会"无凭证先连一次 → 1002"。
+- **`dtoken` 不写进 URL**：设备凭证用 `ffrdp_set(ctx, "dtoken", tok)` 下发（**不自动重启**，下一次
+  p2p 后端 start 才生效）—— 正常顺序就是 init → set dtoken → set i_state 1；也可以直接写进 init
+  params（`...,dtoken:<token>`，首次 start 即生效）。URL 里真写了也不做特殊处理（原样透传），
+  启动日志会把它打成 `dtoken:***`（`ffrdp_set` 下发的显示为 `s_dtoken:***`）。
+- `ffrdp_set` 只对 `*onffp2p://` 实例有效：`i_state` `0` = 停后端（拆链、对象保留）/ `1` = 启
+  （**p2p 的起链入口**）/ `4`、`5` = 重启（换凭证用）。客户端重启会把主连接打回 `HS_NONE`，
+  链路就绪后重新握手；服务端旧连接靠 keepalive 回收后接受新 SYN。
+- **两端帧层加密默认开**（库缺省是明文）：没写 `i_p2p_crypto` 就补 `i_p2p_crypto:1`；显式
+  `i_p2p_crypto:0` 才关，但**两端必须一致**，否则整帧被丢（现象是一个字节都过不去）。
+
 ## 三、连接与句柄
 
 - 句柄 = **代号 × `FFRDP_MAXCONN` + 槽号** ✓（不是表的下标 ✗）；应用只把它当**不透明 int** 用 ✓。
@@ -144,6 +182,7 @@ ffp2p 仓库的 `docs/stun-punch.md` 5.1 与 `docs/data-plane-detach.md` 2.1。
 | `FFRDP_RECVDATA` | ✅ 已接线 ✓（`t_recvdata` 验收 ✓）——`FFRDP_CONSUMED` ⇒ 应用在回调里取走、协议不留 ✓；`NOT_CONSUMED` ⇒ 留在接收环那一槽里等 `ffrdp_recv`（读完才还槽 ✓）|
 | `ffrdp_isdead` | ✅ 已按句柄收口 ✓：`ffrdp_isdead(ctxt, conn)` ✓（1 = 失联（句柄指向已关闭的连接也算 ✓）/ 0 = 活着 / -1 = 参数错或句柄越界 ✓）|
 | `ffrdp_close` | ✅ 已落地 ✓（`t_handshake` 阶段 6/7 验收 ✓）——`0` = 受理 ✓ / `-1` = 无效句柄 ✓；走 FIN 挥手（`hs:1`）或本地拆除（`hs:0`）✓ |
+| `ffrdp_set` | ✅ 已落地 ✓（只对 `*onffp2p://` ✓）——`dtoken` 只记录、下一次 start 生效 ✓；`i_state` `0/1/4/5` 停/启/重启内部 p2p 后端 ✓（见 §2.1 ✓）|
 | `idle_ms`（keep-alive）| ✅ 已接线 ✓（`t_keepalive` 验收 ✓）——探活用 QUERY ✓；判死时服务端收摊 ✓、客户端置 `HS_FAILED` ✓ |
 | 句柄失效后的 `send`/`recv` | ✅ 已明确 ✓：**对端 FIN / keepalive 判死之后**，旧句柄上 `send`/`recv` 返回 `FFRDP_CONN_INVALID`（-1 ✓，表槽已清）/ `FFRDP_CLOSED`（0 ✓，正是"等的时候断的"）⇒ **不会崩** ✓（真机上这里曾经是空指针/释放后使用 ⇒ SIGSEGV ✗，已修 ✓）|
 

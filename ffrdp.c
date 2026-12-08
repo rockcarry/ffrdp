@@ -1149,7 +1149,7 @@ static void ffrdp_p2p_link_ready(void *user, const char *peer_text, int via_rela
 #endif
 
 // 配置串解析（v2）："ffrdps://ip[:port][,key:val]..." / "ffrdpc://ip[:port][,key:val]..."。
-// p2p 变体："ffrdpsonffp2p://local:UUID_A[,remote:UUID_B],server:信令[,stun:...]"（无地址段）。
+// p2p 变体："ffrdponffp2p://[<对端 uuid>@]<信令主机>[:端口][,key:val]..."（无地址段；带 @ = 客户端）。
 void* ffrdp_init(void *params, FFRDP_CALLBACK callback, void *cbctx)
 {
     FFRDPCONTEXT *ffrdp = NULL;
@@ -1163,21 +1163,64 @@ void* ffrdp_init(void *params, FFRDP_CALLBACK callback, void *cbctx)
     if (!params) { printf("ffrdp_init: params is NULL\n"); return NULL; }
     snprintf(buf, sizeof(buf), "%s", (char*)params);
     text = buf;
-    // 新 scheme 必须排在前面判：ffrdpsonffp2p:// 与 ffrdps:// 的第 7 个字符不同，不会互相吃掉，
+    // 新 scheme 必须排在前面判：ffrdponffp2p:// 与 ffrdps:// 的第 7 个字符不同，不会互相吃掉，
     // 但先判长的更不容易在以后加变体时出错。
-    if      (strncmp(text, "ffrdpsonffp2p://", 16) == 0) { server = 1; p2p = 1; text += 16; }
-    else if (strncmp(text, "ffrdpconffp2p://", 16) == 0) { server = 0; p2p = 1; text += 16; }
+    if      (strncmp(text, "ffrdponffp2p://", 15) == 0) { p2p = 1; text += 15; }
     else if (strncmp(text, "ffrdps://", 9) == 0) { server = 1; text += 9; }
     else if (strncmp(text, "ffrdpc://", 9) == 0) { server = 0; text += 9; }
     else {
-        printf("ffrdp_init: params must start with ffrdps://, ffrdpc://, ffrdpsonffp2p:// or "
-               "ffrdpconffp2p:// (got \"%s\")\n", buf);
+        printf("ffrdp_init: params must start with ffrdps://, ffrdpc:// or ffrdponffp2p:// "
+               "(got \"%s\")\n", buf);
         return NULL;
     }
     if (p2p) {
-        // p2p 没有"地址"那一段：整串都是 key:value（local:/remote:/server:/stun:/...）
+        // p2p 的 authority：[<对端 uuid>@]<信令主机>[:端口]。@ 前是对端 uuid ⇒ 本端是客户端；
+        // 没有 @ ⇒ 服务端。之后的逗号键照旧解析/透传（local:/dtoken:/stun:/...）。
+        char        auth[192];
+        char        host[192];
+        char        uuid[128] = "";
+        const char *comma = strchr(text, ',');
+        size_t      alen  = comma ? (size_t)(comma - text) : strlen(text);
+        const char *at;
+        int         n;
+
+        if (alen == 0 || alen >= sizeof(auth)) { printf("ffrdp_init: p2p URL 缺信令主机（或过长）\n"); return NULL; }
+        memcpy(auth, text, alen);
+        auth[alen] = '\0';
+        at = strchr(auth, '@');
+        if (at) {
+            size_t un = (size_t)(at - auth);
+            if (un == 0 || un >= sizeof(uuid)) { printf("ffrdp_init: p2p URL 的 @ 前面缺对端 uuid\n"); return NULL; }
+            memcpy(uuid, auth, un);
+            uuid[un] = '\0';
+            snprintf(host, sizeof(host), "%s", at + 1);
+            server = 0;
+        } else {
+            snprintf(host, sizeof(host), "%s", auth);
+            server = 1;
+        }
+        if (!host[0]) { printf("ffrdp_init: p2p URL 缺信令主机\n"); return NULL; }
+        /* 主机只写名字时补 https://（库只认 URL；不写 scheme ⇒ 默认 https）。
+         * 明文必须显式写 http://，显式给的 scheme 原样保留；端口缺省 443/80 ——
+         * 要 8080 就写 host:8080（端口按 scheme 走：https+8080 就是 https://host:8080）。 */
+        if (uuid[0]) {
+            n = snprintf(p2p_params + p2p_n, sizeof(p2p_params) - (size_t)p2p_n, "remote:%s,", uuid);
+            if (n < 0 || p2p_n + n >= (int)sizeof(p2p_params)) {
+                printf("ffrdp_init: p2p 参数过长（上限 %u 字节）\n", (unsigned)sizeof(p2p_params));
+                return NULL;
+            }
+            p2p_n += n;
+        }
+        n = snprintf(p2p_params + p2p_n, sizeof(p2p_params) - (size_t)p2p_n, "server:%s%s",
+                     (strncmp(host, "http://", 7) == 0 || strncmp(host, "https://", 8) == 0)
+                         ? "" : "https://", host);
+        if (n < 0 || p2p_n + n >= (int)sizeof(p2p_params)) {
+            printf("ffrdp_init: p2p 参数过长（上限 %u 字节）\n", (unsigned)sizeof(p2p_params));
+            return NULL;
+        }
+        p2p_n += n;
         addr = NULL;
-        key  = text;
+        key  = comma ? (char*)comma + 1 : text + alen;
     } else {
         addr = text;
         key  = strchr(text, ',');
@@ -1207,11 +1250,12 @@ void* ffrdp_init(void *params, FFRDP_CALLBACK callback, void *cbctx)
         else if (!strcmp(key, "hs_retry"))     hs_retry_max = val;
         else if (p2p) {
             // 其余键原样交给 ffp2p（local/remote/server/stun 以及它自己的 i_*/s_* 键）：
-            // ffrdp 不该维护第二份词表，ffp2p 新增键也就能直接用。server 补 http:// —— 它只认 URL。
+            // ffrdp 不该维护第二份词表，ffp2p 新增键也就能直接用。server 只写主机时补 https://
+            // （与 authority 同一个缺省：不写 scheme 就是 https，要明文必须显式写 http://）。
             int n;
             if (!strcmp(key, "server") && strncmp(colon, "http://", 7) != 0 && strncmp(colon, "https://", 8) != 0)
                 n = snprintf(p2p_params + p2p_n, sizeof(p2p_params) - (size_t)p2p_n,
-                             "%sserver:http://%s", p2p_n ? "," : "", colon);
+                             "%sserver:https://%s", p2p_n ? "," : "", colon);
             else
                 n = snprintf(p2p_params + p2p_n, sizeof(p2p_params) - (size_t)p2p_n,
                              "%s%s:%s", p2p_n ? "," : "", key, colon);
@@ -1284,14 +1328,13 @@ void* ffrdp_init(void *params, FFRDP_CALLBACK callback, void *cbctx)
             // 库托管数据面：本层没有 socket、也没有 fd 要接管；参数就是 ffp2p 的 key:value 串。
             ffrdp->is_server = server ? 1 : 0;
 #if FFRDP_WITH_FFP2P
-            // 两段式：先挂句柄、再 start —— 链路就绪回调要发第一个 SYN，那一刻 lowlevel 必须就位。
+            /* 只挂句柄、**不建链**：起链交给 ffrdp_set("i_state", "1")（重启用 "4"/"5"）。
+             * 这样凭证可以先 set 再起链 —— token 晚于 init 才拿到是常态，而 p2p 的第一次
+             * start 就带齐凭证，不会先"无凭证连一次 → 1002 → 拆链重来"。
+             * 链路就绪回调仍在 lowlevel 内部线程上触发，客户端的第一发 SYN 由它在就绪后发。 */
             ffrdp->lowlevel = ffrdp_p2p_lowlevel_init(p2p_params, ffrdp_lowlevel_cb, ffrdp,
                                                       ffrdp_p2p_link_ready, ffrdp);
             if (!ffrdp->lowlevel) { printf("failed to create the p2p lowlevel !\n"); goto failed; }
-            if (ffrdp_p2p_lowlevel_start(ffrdp->lowlevel) != 0) {
-                printf("<2> ffrdp: p2p 启动失败（params \"%s\"）\n", p2p_params);
-                goto failed;
-            }
 #else
             printf("<2> ffrdp_init: *onffp2p:// 需要 libffp2p，本版本未编译 p2p 支持（FFRDP_WITH_FFP2P=0）\n");
             goto failed;
@@ -1450,6 +1493,81 @@ void ffrdp_exit(void *ctxt)
     pthread_mutex_destroy(&ffrdp->lock);
     FFEXIT_STAGE(6); // cond/mutex 已销毁
     free(ffrdp);
+}
+
+#if FFRDP_WITH_FFP2P
+// i_state 停机/重启：客户端的主连接要在新链路上重新握手 —— 不把它打回 HS_NONE，链路就绪回调会
+// 认为"链路已在用"而跳过 SYN（见 ffrdp_p2p_link_ready 的判据），业务再也起不来。
+// 服务端不动连接表：旧链路对应的连接靠 keepalive 判死回收，新 SYN 到了自然会建新连接。
+// **停低层必须在 ffrdp->lock 之外**：低层线程可能正在 link_ready 里等这把锁，join 会互等。
+static int ffrdp_p2p_restart(FFRDPCONTEXT *ffrdp, int stop, int start)
+{
+    FFRDP_LOWLEVEL *ll = ffrdp->lowlevel;
+    int             rc = 0;
+
+    if (!ll) return FFRDP_EINVAL;
+    if (stop) {
+        pthread_mutex_lock(&ffrdp->lock);
+        if (!ffrdp->is_server) {
+            ffrdp->conn.hs_state  = HS_NONE;
+            ffrdp->conn.hs_round  = 0;
+            ffrdp->conn.peer_addr = 0;
+        }
+        pthread_mutex_unlock(&ffrdp->lock);
+        if (ffrdp_p2p_lowlevel_stop(ll) != 0) rc = FFRDP_EINVAL;
+    }
+    if (rc == 0 && start && !ffrdp_p2p_lowlevel_running(ll)) {
+        if (ffrdp_p2p_lowlevel_start(ll) != 0) rc = FFRDP_EINVAL;
+        else if (ffrdp->lowlevel) ffrdp->lowlevel->timer(ffrdp->lowlevel, get_timestamp32_ms());
+    }
+    return rc;
+}
+#endif
+
+// 运行期设置：只对 *onffp2p:// 实例有效（语义见 ffrdp.h）。
+int ffrdp_set(void *ctxt, char *key, char *val)
+{
+    FFRDPCONTEXT *ffrdp = (FFRDPCONTEXT*)ctxt;
+#if !FFRDP_WITH_FFP2P
+    (void)val;   // 没有 p2p 后端时用不到值，只有键用于报错
+#endif
+
+    if (!ffrdp || !key) return FFRDP_EINVAL;
+    if (!ffrdp->p2p) {
+        printf("<3> ffrdp: set(%s) 只对 *onffp2p:// 实例有效\n", key);
+        return FFRDP_EINVAL;
+    }
+    if (!ffrdp->lowlevel) return FFRDP_EINVAL;
+
+    if (strcmp(key, "dtoken") == 0 || strcmp(key, "s_dtoken") == 0) {
+#if FFRDP_WITH_FFP2P
+        /* 只记下来，**不自动重启**：下一次 start 才用它（init 后起链就 set("i_state","1")，
+         * 换凭证则 set("i_state","4") 重启后端）。设了就以它为准，覆盖 init params 里的
+         * 同名键；空串/NULL = 清掉。 */
+        return ffrdp_p2p_lowlevel_set_dtoken(ffrdp->lowlevel, val ? val : "") == 0 ? 0 : FFRDP_EINVAL;
+#else
+        return FFRDP_EINVAL;
+#endif
+    }
+    if (strcmp(key, "i_state") == 0) {
+#if FFRDP_WITH_FFP2P
+        int state = val ? atoi(val) : -1;   // 与 module_thread 同一套：0=stop / 1=start / 4、5=restart
+
+        switch (state) {
+        case 0:  return ffrdp_p2p_restart(ffrdp, 1, 0);
+        case 1:  return ffrdp_p2p_restart(ffrdp, 0, 1);
+        case 4:
+        case 5:  return ffrdp_p2p_restart(ffrdp, 1, 1);
+        default:
+            printf("<2> ffrdp: i_state %d 不支持（0=stop, 1=start, 4/5=restart）\n", state);
+            return FFRDP_EINVAL;
+        }
+#else
+        return FFRDP_EINVAL;
+#endif
+    }
+    printf("<3> ffrdp: set: 不认识的键 \"%s\"\n", key);
+    return FFRDP_EINVAL;
 }
 
 // ①-41：ffrdp_send 现在直接成帧 ⇒ 下面这个成帧器需要前向声明 ✓。

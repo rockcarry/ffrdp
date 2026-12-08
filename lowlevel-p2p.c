@@ -118,8 +118,10 @@ typedef struct {
     int                asleep;
     pthread_mutex_t    lock;           // 守着 deadline 与 asleep（两者都跨线程写）
     uint32_t           deadline;
-    int                closing;        // exit 之后库的回调不能再入队
+    int                closing;        // exit/stop 之后库的回调不能再入队
     int                link_up;        // 本次连接是否已向上层报过 LINK（切腿不重报）
+    pthread_mutex_t    plock;          // 守着 p2p 句柄与 dtoken：stop()/start() 与 send() 可能并发
+    char               dtoken[128];    // ffrdp_set("dtoken") 下发的设备凭证（下一次 start 才用）
 
     uint32_t           tx_fail;        // ffp2p_client_send 没送出去的帧数
     int                tx_fail_last;   // 最近一次的原因（-1 = 库还没连上）
@@ -153,11 +155,19 @@ static int ffrdp_p2p_wakeup_create(P2P_LOWLEVEL *p)
 static void ffrdp_p2p_notify(P2P_LOWLEVEL *p)
 {
     char b = 1;
-    int  n;
-    if (!p || p->notify < 0) return;
-    // 结果存进变量而不是丢掉 —— send() 是 warn_unused_result。
-    n = (int)send(p->notify, &b, 1, 0);
-    (void)n;
+    int  fd, n;
+
+    if (!p) return;
+    /* fd 由本层线程在退出时置 -1 并关闭 ⇒ 取 fd 与发送都要在 lock 里，否则可能写到已关闭的编号上
+     * （stop()/start() 会让这条路径在运行期真的发生）。 */
+    pthread_mutex_lock(&p->lock);
+    fd = p->notify;
+    if (fd >= 0) {
+        // 结果存进变量而不是丢掉 —— send() 是 warn_unused_result。
+        n = (int)send(fd, &b, 1, 0);
+        (void)n;
+    }
+    pthread_mutex_unlock(&p->lock);
 }
 
 static void ffrdp_p2p_notify_drain(P2P_LOWLEVEL *p)
@@ -293,8 +303,11 @@ static int ffrdp_p2p_lowlevel_send(void *fl, uint64_t addr, uint8_t *buf, int le
     // addr 在这里没有意义：对端由库按 link 唯一确定（单 peer）。协议层照旧带着它，是因为
     // 接口对两个后端是同一个。
     (void)addr;
-    if (!p || !p->p2p || !buf || len <= 0) return -1;
-    rc = ffp2p_client_send(p->p2p, 0, buf, len);
+    if (!p || !buf || len <= 0) return -1;
+    /* p2p 句柄在 stop()/start() 之间会被换掉 ⇒ 取用与调用要在 plock 里，否则会打到已 exit 的实例。 */
+    pthread_mutex_lock(&p->plock);
+    rc = p->p2p ? ffp2p_client_send(p->p2p, 0, buf, len) : -1;
+    pthread_mutex_unlock(&p->plock);
     if (rc > 0) return 0;   // 库自己吞下了这一帧（成功时返回 len）
     // 没送出去只有两种原因：链路还没通（上层的握手/重传会再来），或载荷超了库的上限
     // （ffrdp.c 已经把 mss 钳住，真出现就是配置或两端不一致）。都要记账并限频打出来 ——
@@ -328,20 +341,18 @@ static int ffrdp_p2p_lowlevel_timer(void *fl, uint32_t deadline_ms)
     return 0;
 }
 
-static void ffrdp_p2p_lowlevel_exit(void *fl)
+// 拆掉"这一次连接"：关库回调入口、停并 join 本层线程、再关 ffp2p。对象本身留着，可以再 start()。
+// **不能**从这个后端自己的回调里调它（那里 join 自己）。
+static void ffrdp_p2p_link_release(P2P_LOWLEVEL *p)
 {
-    P2P_LOWLEVEL *p = (P2P_LOWLEVEL*)fl;
+    void *inst;
 
-    if (!p) return;
-    // 契约上 exit() 不能从自己的回调里调（那里 join 自己）；这一支只把停标志立起来，
-    // 线程跑完这一圈自己退出（与 UDP 后端同一处理）。
-    if (p->mthread.hthread && p->mthread.hthread == (void*)pthread_self()) {
-        p->mthread.flags |= MOD_THREAD_FLAG_STOP;
-        return;
-    }
-    // 先关门：库的回调从此不再入队（否则下面的 join/free 会和它抢队列）。
+    // 先关门：库的回调从此不再入队（否则下面的 join/free 会和它抢队列）；顺手丢掉旧链路留下的事件，
+    // 否则重新 start 后的第一圈会把上一轮的 LINK/DATA 当成本轮的。
     pthread_mutex_lock(&p->qlock);
-    p->closing = 1;
+    p->closing  = 1;
+    p->q_head   = 0;
+    p->q_count  = 0;
     pthread_mutex_unlock(&p->qlock);
     // 顺序就是要点：**先置停标志、再唤醒** —— 反过来的话，一个正在两圈之间的线程会吃掉字节、
     // 看不到标志、又睡回去。
@@ -349,13 +360,30 @@ static void ffrdp_p2p_lowlevel_exit(void *fl)
     ffrdp_p2p_notify(p);
     module_thread_set_state(&p->mthread, 0);   // 停它并 join：线程拥有唤醒 socket
     // 线程已停 ⇒ 现在才能关 ffp2p（它的 worker 会回调本层，虽然已被 closing 挡住）。
-    if (p->p2p) {
-        ffp2p_client_set(p->p2p, FFP2P_KEY_STATE, (void*)(intptr_t)0);
-        ffp2p_client_exit(p->p2p);
-        p->p2p = NULL;
+    pthread_mutex_lock(&p->plock);
+    inst = p->p2p;
+    p->p2p = NULL;
+    pthread_mutex_unlock(&p->plock);
+    if (inst) {
+        ffp2p_client_set(inst, FFP2P_KEY_STATE, (void*)(intptr_t)0);
+        ffp2p_client_exit(inst);
     }
+}
+
+static void ffrdp_p2p_lowlevel_exit(void *fl)
+{
+    P2P_LOWLEVEL *p = (P2P_LOWLEVEL*)fl;
+    if (!p) return;
+    // 契约上 exit() 不能从自己的回调里调（那里 join 自己）；这一支只把停标志立起来，
+    // 线程跑完这一圈自己退出（与 UDP 后端同一处理）。
+    if (p->mthread.hthread && p->mthread.hthread == (void*)pthread_self()) {
+        p->mthread.flags |= MOD_THREAD_FLAG_STOP;
+        return;
+    }
+    ffrdp_p2p_link_release(p);
     pthread_mutex_destroy(&p->lock);
     pthread_mutex_destroy(&p->qlock);
+    pthread_mutex_destroy(&p->plock);
     free(p->params);
     free(p);
 }
@@ -425,7 +453,13 @@ static void* ffrdp_p2p_lowlevel_proc(void *arg)
         ffrdp_p2p_tick(p);
     }
 
-    if (p->notify >= 0) { closesocket(p->notify); p->notify = -1; }
+    {   int fd;
+        pthread_mutex_lock(&p->lock);
+        fd = p->notify;
+        p->notify = -1;
+        pthread_mutex_unlock(&p->lock);
+        if (fd >= 0) closesocket(fd);
+    }
     socket_exit();
     free(m);
     return NULL;
@@ -449,13 +483,15 @@ FFRDP_LOWLEVEL* ffrdp_p2p_lowlevel_init(const char *params, FFRDP_LOWLEVEL_CB ca
     p->notify    = -1;
     p->mthread.proc = ffrdp_p2p_lowlevel_proc;
     p->mthread.arg  = p;
-    pthread_mutex_init(&p->lock, NULL);
+    pthread_mutex_init(&p->lock , NULL);
     pthread_mutex_init(&p->qlock, NULL);
+    pthread_mutex_init(&p->plock, NULL);
     // params 由本层持有到 start()：库 init 要整串，而两段式意味着中间还要插一步"挂句柄"。
     {   size_t n    = strlen(params);
         char  *copy = (char*)malloc(n + 1);
         if (!copy) {
-            pthread_mutex_destroy(&p->lock); pthread_mutex_destroy(&p->qlock); free(p);
+            pthread_mutex_destroy(&p->lock); pthread_mutex_destroy(&p->qlock);
+            pthread_mutex_destroy(&p->plock); free(p);
             return NULL;
         }
         memcpy(copy, params, n + 1);
@@ -464,23 +500,62 @@ FFRDP_LOWLEVEL* ffrdp_p2p_lowlevel_init(const char *params, FFRDP_LOWLEVEL_CB ca
     return (FFRDP_LOWLEVEL*)p;
 }
 
+// 打日志用：把 dtoken/s_dtoken、relay_psk/s_relay_psk 的值换成 ***，其余原样。它们是设备身份
+// 凭证与中继密钥，不能因为排障日志泄漏到 console / 日志文件。装不下就截断（只影响这一行日志）。
+static void ffrdp_p2p_params_log(const char *params, char *out, size_t cap)
+{
+    const char *p = params;
+    size_t      o = 0;
+
+    while (*p && o + 1 < cap) {
+        const char *end  = strchr(p, ',');
+        size_t      n    = end ? (size_t)(end - p) : strlen(p);
+        int         hide = (n >= 9 && memcmp(p, "s_dtoken:", 9) == 0) ||
+                           (n >= 7 && memcmp(p, "dtoken:", 7) == 0) ||  // "dtoken:" 是 7 个字符
+                           (n >= 12 && memcmp(p, "s_relay_psk:", 12) == 0) ||
+                           (n >= 10 && memcmp(p, "relay_psk:", 10) == 0);  // 中继密钥同样不能进日志
+
+        if (hide) {
+            size_t k = (size_t)(strchr(p, ':') - p) + 1;  // 保留 "键名:"
+            if (o + k + 3 < cap) { memcpy(out + o, p, k); o += k; memcpy(out + o, "***", 3); o += 3; }
+        } else if (o + n < cap) {
+            memcpy(out + o, p, n); o += n;
+        }
+        if (end && o + 1 < cap) out[o++] = ',';  // 只有还有下一段才补逗号（末段 end == NULL）
+        p = end ? end + 1 : p + n;
+    }
+    out[o] = '\0';
+}
+
 int ffrdp_p2p_lowlevel_start(FFRDP_LOWLEVEL *fl)
 {
     P2P_LOWLEVEL *p = (P2P_LOWLEVEL*)fl;
-    char          params[640];
+    char          params[768];
+    char          token [128];
+    char          shown [768];
 
     if (!p || p->p2p) return -1;
+    if (p->mthread.hthread) ffrdp_p2p_link_release(p);  // 上一次 start 失败可能留下一个还在跑的线程
+    pthread_mutex_lock(&p->plock);
+    snprintf(token, sizeof(token), "%s", p->dtoken);
+    pthread_mutex_unlock(&p->plock);
     if (!strstr(p->params, "server:")) { printf("ffrdp_init: p2p 必须给 server:<信令服务器>\n"); return -1; }
     /* local:<UUID> 可以不写：带 dtoken 时库自己发一次 vnet.sync 把 uuid 换回来（见
-     * resolve_local_uuid_from_token）。两个都没给才一定建不了链，这里只提醒、不拦。 */
-    if (!strstr(p->params, "local:") && !strstr(p->params, "dtoken:"))
+     * resolve_local_uuid_from_token）。两个都没给才一定建不了链，这里只提醒、不拦 ——
+     * 调用方的正常流程是 init 之后先 set("dtoken")、再 set("i_state","1") 起链。 */
+    if (!strstr(p->params, "local:") && !strstr(p->params, "dtoken:") && !token[0])
         printf("<2> ffrdp: p2p 既没给 local:<本机 UUID> 也没给 dtoken:<设备 token>，将无法建链\n");
     snprintf(params, sizeof(params), "%s", p->params);
+    /* ffrdp_set("dtoken") 下发的凭证：**最后追加** ⇒ 与 params 里的同名键同时存在时以它为准。
+     * 只在下一次 start 生效（set 本身不重启：init 后起链用 i_state 1，换凭证用 4 重启）。 */
+    if (token[0]) {
+        size_t n = strlen(params);
+        if (n + sizeof(token) + 12 < sizeof(params)) snprintf(params + n, sizeof(params) - n, ",s_dtoken:%s", token);
+    }
     /* 被动端（不配 remote）只能靠 sync 拿到链路与对端候选，而 ffp2p 默认 sync_idle = 30 s ⇒
      * 打洞要等半分钟，比协议层握手和应用层建连超时都长。只补"没显式给"的 10 s：再快就变成
      * 频繁打信令；用户写了 sync_idle 就完全听用户的。 */
     {   size_t n = strlen(params);
-
         if (!strstr(params, "sync_idle") && n + 24 < sizeof(params))
             snprintf(params + n, sizeof(params) - n, ",i_sync_idle:10000");
     }
@@ -490,7 +565,6 @@ int ffrdp_p2p_lowlevel_start(FFRDP_LOWLEVEL *fl)
      * 成对配：N × (RTT + 探活间隔) 必须小于它，否则永远攒不够 ⇒ 一路判失败。
      * 只认 "i_stabilize:"（只配 i_stabilize_probes 时也要命中，两个键成对生效）。 */
     {   size_t n = strlen(params);
-
         if (!strstr(params, "i_stabilize:") && n + 26 < sizeof(params))
             snprintf(params + n, sizeof(params) - n, ",i_stabilize:15000");
     }
@@ -498,22 +572,100 @@ int ffrdp_p2p_lowlevel_start(FFRDP_LOWLEVEL *fl)
      * 只补"没显式给"的 1 —— 写了 i_p2p_crypto:0 就完全听用户的（但两端必须一致：一端开
      * 一端关，收侧按模式不符把整帧丢掉，现象照样是一个字节都过不去）。 */
     {   size_t n = strlen(params);
-
         if (!p2p_crypto_value(params) && n + 18 < sizeof(params))
             snprintf(params + n, sizeof(params) - n, ",i_p2p_crypto:1");
     }
+    /* 中继参数**默认自动取**：本后端一条连接一个实例，不像 vpn 那样带 dtoken 的对端实例成堆，
+     * 打开 relay_auto 只多一次 vnet.sync。给了凭证才补；调用方显式给了中继地址或
+     * i_relay_auto 就完全听调用方的（显式地址优先，不需要再问控制面）。 */
+    {   size_t n = strlen(params);
+
+        if (strstr(params, "dtoken:") && !strstr(params, "relay:") &&
+            !strstr(params, "relay_server") && !strstr(params, "i_relay_auto") &&
+            n + 16 < sizeof(params))
+            snprintf(params + n, sizeof(params) - n, ",i_relay_auto:1");
+    }
+    /* 中继腿**先通、直连后接管**：库缺省是"打洞连失 3 轮才兜底"，对交互式业务太晚，
+     * 而中继腿本来就比首轮打洞快（实测 1 s 级）。没有中继地址时库不会开这条腿，
+     * 这个键是无害的；调用方显式写 i_dual:0 就保持"失败才兜底"。 */
+    {   size_t n = strlen(params);
+        if (!strstr(params, "i_dual") && n + 12 < sizeof(params))
+            snprintf(params + n, sizeof(params) - n, ",i_dual:1");
+    }
     // 先起本层线程（唤醒 socket 与队列的另一端都在它手里），再建链 ⇒ 库的第一批事件就有人收。
+    pthread_mutex_lock(&p->qlock);
+    p->closing = 0;
+    p->q_head  = 0;
+    p->q_count = 0;
+    pthread_mutex_unlock(&p->qlock);
     module_thread_set_state(&p->mthread, 1);
     p->p2p = ffp2p_client_init((void*)params, ffrdp_p2p_event, p);
-    if (!p->p2p) { printf("failed to init ffp2p !\n"); return -1; }
-    if (ffp2p_client_set(p->p2p, FFP2P_KEY_STATE, (void*)(intptr_t)1) != 0) {
-        printf("<2> ffrdp: ffp2p 启动失败（params \"%s\"）\n", params);
-        ffp2p_client_exit(p->p2p);
-        p->p2p = NULL;
+    if (!p->p2p) {
+        ffrdp_p2p_params_log(params, shown, sizeof(shown));
+        printf("<2> ffrdp: ffp2p init 失败（params %s）\n", shown);
+        ffrdp_p2p_link_release(p);
+        pthread_mutex_lock(&p->qlock); p->closing = 0; pthread_mutex_unlock(&p->qlock);
         return -1;
     }
-    printf("<6> ffrdp: p2p 已启动（%s），帧层加密%s\n", params,
+    if (ffp2p_client_set(p->p2p, FFP2P_KEY_STATE, (void*)(intptr_t)1) != 0) {
+        ffrdp_p2p_params_log(params, shown, sizeof(shown));
+        printf("<2> ffrdp: ffp2p 启动失败（params %s）\n", shown);
+        ffrdp_p2p_link_release(p);
+        pthread_mutex_lock(&p->qlock); p->closing = 0; pthread_mutex_unlock(&p->qlock);
+        return -1;
+    }
+    ffrdp_p2p_params_log(params, shown, sizeof(shown));
+    printf("<6> ffrdp: p2p 已启动（%s），帧层加密%s\n", shown,
            p2p_crypto_on(params) ? "开" : "关（i_p2p_crypto:0）");
+    fflush(stdout);
+    return 0;
+}
+
+int ffrdp_p2p_lowlevel_running(FFRDP_LOWLEVEL *fl)
+{
+    P2P_LOWLEVEL *p = (P2P_LOWLEVEL*)fl;
+    int           on;
+    if (!p) return 0;
+    pthread_mutex_lock(&p->plock);
+    on = p->p2p ? 1 : 0;
+    pthread_mutex_unlock(&p->plock);
+    return on;
+}
+
+int ffrdp_p2p_lowlevel_set_dtoken(FFRDP_LOWLEVEL *fl, const char *token)
+{
+    P2P_LOWLEVEL *p = (P2P_LOWLEVEL*)fl;
+    if (!p) return -1;
+    pthread_mutex_lock(&p->plock);
+    snprintf(p->dtoken, sizeof(p->dtoken), "%s", token ? token : "");
+    pthread_mutex_unlock(&p->plock);
+    return 0;
+}
+
+// 拆链但**保留对象**：停并 join 本层线程、关掉 ffp2p，下一次 start() 重新建链。
+int ffrdp_p2p_lowlevel_stop(FFRDP_LOWLEVEL *fl)
+{
+    P2P_LOWLEVEL *p = (P2P_LOWLEVEL*)fl;
+
+    if (!p) return -1;
+    if (p->mthread.hthread && p->mthread.hthread == (void*)pthread_self()) {
+        p->mthread.flags |= MOD_THREAD_FLAG_STOP;
+        return -1;
+    }
+    if (!p->mthread.hthread && !p->p2p) return 0;  // 已经停着
+    ffrdp_p2p_link_release(p);
+    // 复位"这一次连接"的状态：再 start 时从头来（LINK 要重报、失败计数不再累计）。
+    pthread_mutex_lock(&p->qlock);
+    p->closing = 0;
+    pthread_mutex_unlock(&p->qlock);
+    p->link_up      = 0;
+    p->tx_fail      = 0;
+    p->tx_fail_last = -1;
+    pthread_mutex_lock(&p->lock);
+    p->deadline = 0;
+    p->asleep   = 0;
+    pthread_mutex_unlock(&p->lock);
+    printf("<6> ffrdp: p2p 后端已停止（等下一次 start）\n");
     fflush(stdout);
     return 0;
 }
