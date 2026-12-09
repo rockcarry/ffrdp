@@ -89,7 +89,9 @@ if [ -n "$TARGET" ]; then
     esac
 fi
 
-say() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
+# ⚠ 必须走 stderr：iperf_one / iperf_bidir 的结果是用 `$(...)` 取回的，诊断行一旦落在
+#   stdout 就会被当成返回值（实测把 "16:36:36" 这个时间戳写进了 base-bidir.csv）。
+say() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() { echo "✗ $*" >&2; exit 2; }
 
 env_name() { case "$1" in lo) echo "lo（本地回环）";; slow) echo "慢 AP（有带宽限制）";; fast) echo "快 AP（无带宽限制）";; *) echo "$1";; esac; }
@@ -357,9 +359,16 @@ base_run() {  # $1=环境 $2=输出前缀
                 local bd bup bdn
                 bd="$(iperf_bidir "$e" "$p/iperf-bidir.txt")"
                 bup="${bd%% *}"; bdn="${bd##* }"
+                # 只接受纯数字。诊断行现在走 stderr（见 say），但取数这一侧也要设闸：
+                # 历史上就因为 say 落在 stdout，把 "16:36:36" 这个时间戳写进了 base-bidir.csv。
+                case "${bup}${bdn}" in *[!0-9.-]*) bup="-"; bdn="-" ;; esac
                 printf '%s,%s,%s\n' "$e" "$bup" "$bdn" >> "$OUT/base-bidir.csv"
                 BB["$e"]="$bup/$bdn"
-                say "  基线 $e：iperf3 双向 发/收 ${bup}/${bdn} MB/s"
+                if [ "$bup" = "-" ]; then
+                    say "  基线 $e：iperf3 双向**采集失败**（不计入报告；单向读数见 base.csv）"
+                else
+                    say "  基线 $e：iperf3 双向 发/收 ${bup}/${bdn} MB/s"
+                fi
             else
                 say "  ⚠ iperf3 没有 --bidir（需 ≥ 3.7）⇒ 双向基线留空"
             fi
@@ -423,6 +432,28 @@ _bitrate_mbps() {  # $1="数字 单位" ⇒ MB/s（空 ⇒ "-"）
         printf "%.2f", m }'
 }
 
+_wait_listen() {  # $1=环境 $2=最多等几秒 ⇒ 等到端口真的 LISTEN
+    # 为什么不能只 `sleep 1`：远端经 VPN/AP 时 ssh 建链就要几百 ms，iperf3 还没 bind 客户端
+    # 就已经连了 ⇒ `Connection refused`（快 AP 双向档踩的就是这个）。
+    # 注意**不能用 tcp 探测**：iperf3 -s -1 只服务一条连接，探一下就把它的唯一名额用掉、服务端直接退出。
+    local e="$1" n=$(( ${2:-6} * 5 )) i=0
+    # 没有 ss 就不阻塞（检查不了不等于没起来）
+    if is_remote "$e"; then
+        "${SSH[@]}" "$TARGET" "command -v ss >/dev/null 2>&1" 2>/dev/null || return 0
+    else
+        command -v ss >/dev/null 2>&1 || return 0
+    fi
+    while [ "$i" -lt "$n" ]; do
+        if is_remote "$e"; then
+            "${SSH[@]}" "$TARGET" "ss -ltn 2>/dev/null | grep -q ':$IPERF_PORT '" 2>/dev/null && return 0
+        else
+            ss -ltn 2>/dev/null | grep -q ":$IPERF_PORT " && return 0
+        fi
+        sleep 0.2; i=$((i + 1))
+    done
+    return 1
+}
+
 _iperf_server_start() {  # $1=环境 $2=输出前缀 ⇒ 置 IPERF_SP / IPERF_SCP
     if is_remote "$1"; then
         # 服务端真实命令行是 "iperf3 -s -1 -p <port>"，匹配串里必须带 -1，否则 pgrep/pkill 全落空。
@@ -432,13 +463,13 @@ _iperf_server_start() {  # $1=环境 $2=输出前缀 ⇒ 置 IPERF_SP / IPERF_SC
         "${SSH[@]}" "$TARGET" "pkill -f '[i]perf3 -s -1 -p $IPERF_PORT' 2>/dev/null; true" >/dev/null 2>&1
         "${SSH[@]}" "$TARGET" "iperf3 -s -1 -p $IPERF_PORT" > "$2.srv" 2>&1 &
         IPERF_SP=$!
-        sleep 1
+        _wait_listen "$1" 6 || say "  ⚠ $1: iperf3 服务端 6 s 内没 LISTEN（后续可能 Connection refused）"
         cpu_start_remote "$(pat_of "iperf3 -s -1 -p $IPERF_PORT")" $((IPERF_TIME + 15)) "$2.srv.cpu"
         IPERF_SCP=$CPUPID
     else
         iperf3 -s -1 -p "$IPERF_PORT" > "$2.srv" 2>&1 &
         IPERF_SP=$!
-        sleep 1
+        _wait_listen "$1" 6 || say "  ⚠ $1: iperf3 服务端 6 s 内没 LISTEN（后续可能 Connection refused）"
         # 本机起的服务端：pid 就在手上，按 pid 采（远端只能按模式，见上面那条注释）
         cpu_start_local "pid:$IPERF_SP" $((IPERF_TIME + 15)) "$2.srv.cpu"
         IPERF_SCP=$CPUPID
@@ -502,42 +533,45 @@ iperf_bidir() {  # $1=环境 $2=原始输出 $3=并行流数（默认 1）$4=每
     # 非对称（80/20）做不到，得用两个独立实例（见 tcp_run 的 asym 分支 ✓）
     local rarg=""; [ "$rate" -gt 0 ] && rarg="-b $rate"
     local IPERF_SP=0 IPERF_SCP=0
-    _iperf_server_start "$e" "$out"
-    local sp=$IPERF_SP scp=$IPERF_SCP
     # 双向期间的并发 ping：这一档最接近 ffrdp 的真实工作点（上下行同时压满）
     timeout $((IPERF_TIME + 5)) ping -c $((IPERF_TIME * 5)) -i 0.2 -W 2 "$h" > "$out.ping" 2>&1 &
     local pp=$!
     host_cpu_loop $((IPERF_TIME + 2)) > "$out.hostcpu" &
     local hcp=$!
-    # iperf3 3.7 的 --bidir 在某些 NAT/AP 路径上会 `Connection reset by peer`
-    # （实测快 AP：7/7 次全挂在"第二条 stream 建不起来"）⇒ 重试 2 次，仍失败就**降级**，
-    # 不要静默留个 `-/-`（那种"看起来像测到了 0"的坑已经踩过一次 ✗）。
+    # iperf3 3.7 的 --bidir 在某些 NAT/AP/VPN 路径上会 `Connection reset by peer`
+    # （实测快 AP 经 VPN：第一条 stream 被复位，服务端记 "client has unexpectedly closed"）。
+    # ⚠ 每次重试**都必须重启服务端**：`iperf3 -s -1` 服务过一条连接就退出，沿用旧服务端的话
+    #   第二次必然是 `Connection refused`（实测就是这样把"降级重试"变成"两次都失败"的）。
     # CPU 按 **pid** 采（每次尝试各采各的；用 pgrep 模式会采到别的进程 ⇒ 一侧恒 0）
-    local attempt=0 ccp=0 ipid=0
+    local attempt=0 ccp=0 ipid=0 sp=0 scp=0
     while [ "$attempt" -lt 2 ]; do
         attempt=$((attempt + 1))
+        _iperf_server_start "$e" "$out"
+        sp=$IPERF_SP; scp=$IPERF_SCP
         iperf3 -c "$h" -p "$IPERF_PORT" -t "$IPERF_TIME" -i "$DUMP_S" $parg $rarg --bidir > "$out" 2>&1 &
         ipid=$!
         cpu_start_local "pid:$ipid" $((IPERF_TIME + 15)) "$out.cli.cpu"
         ccp=$CPUPID
         wait $ipid 2>/dev/null || true
         wait $ccp 2>/dev/null || true
+        wait $sp 2>/dev/null; wait $scp 2>/dev/null
         grep -q 'iperf3: error' "$out" 2>/dev/null || break
         say "  ⚠ --bidir 第 $attempt 次失败（$(grep -m1 'iperf3: error' "$out")）"
         sleep 2
     done
     wait $pp 2>/dev/null
     wait $hcp 2>/dev/null
-    wait $sp 2>/dev/null; wait $scp 2>/dev/null
     if grep -q 'iperf3: error' "$out" 2>/dev/null; then
-        # 降级：两条单向**顺序**跑（与 asym 档同构，也比没有强）。文件按规范名落在同目录，
-        # perf-tables.sh 发现 bidir 没数据时会自动回退读这两个 ✓
+        # 降级：两条单向**顺序**跑。但**不能**把它们当"双向"写进 base-bidir.csv ——
+        # 那是两个不同时刻的单向读数，与"同时双向"不同构（TCP 侧会因此被高估 ✗）。
+        # 结果落到 <out>.fallback 备查，返回值一律 "- -" ⇒ 报告里就是"采集失败"，不是 0 也不是编出来的数。
         local dp; dp="$(dirname "$out")"
-        say "  ⚠ --bidir 两次都失败 ⇒ 降级为两条单向（iperf-up/down.txt）"
+        say "  ⚠ --bidir 两次都失败 ⇒ 降级为两条单向（结果见 iperf-bidir.txt.fallback，不进 base-bidir.csv）"
         local u v
         u="$(iperf_one "$e" "" "$dp/iperf-up.txt" "$par" "$rate")"
         v="$(iperf_one "$e" "-R" "$dp/iperf-down.txt" "$par" "$rate")"
-        printf '%s %s' "$u" "$v"
+        printf '%s %s\n' "$u" "$v" > "$out.fallback"
+        printf -- '- -'
         return 0
     fi
     # --bidir 的行带角色标记：[TX-C] = 客户端发（上行）、[RX-C] = 客户端收（下行）
@@ -578,6 +612,11 @@ run_lo() {  # $1=kind $2=方向 $3=上行% $4=下行% $5=目录 $6=stamp
     sleep 1
     cpu_start_local "$(pat_srv_lo "$BIN")" $((DUR + 25)) "$dir/cpu.server"; local cspid=$CPUPID
     cpu_start_local "$(pat_cli "$BIN" lo)" $((DUR + 25)) "$dir/cpu.client"; local cclid=$CPUPID
+    # 吞吐期间的 ping：与 run_ap 完全同参（-i 0.2、跳过建连的前 5 s），落 <dir>/ping.txt。
+    # 之前只有真机分支采 ⇒ lo 轮的 表 2/表 4 一片"待采"，同一份报告里两种口径（❌）。
+    ( sleep 5; timeout $((DUR - 5 + 10)) ping -c $((DUR * 5 - 25)) -i 0.2 -W 2 127.0.0.1 \
+        > "$dir/ping.txt" 2>&1 ) &
+    local ppid=$!
     local CPIDS="" TPID=0
     for c in $(seq 1 "$ncl"); do
         ( sleep "$DUR"; echo quit ) | timeout $((DUR + 15)) stdbuf -oL "$BIN" \
@@ -591,6 +630,7 @@ run_lo() {  # $1=kind $2=方向 $3=上行% $4=下行% $5=目录 $6=stamp
     wait $spid 2>/dev/null || true
     wait $cspid 2>/dev/null || true
     wait $cclid 2>/dev/null || true
+    wait $ppid 2>/dev/null || true
 
     # 写成与 test.sh 相同的 summary.csv 格式 ⇒ 后面一套解析通吃 ✓
     local csv="$dir/summary.csv"
