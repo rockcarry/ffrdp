@@ -3331,6 +3331,11 @@ static int ffrdp_hs_send(FFRDPCONTEXT *ffrdp, FFRDPCONN *c, uint8_t sub)
     c->hs_tick = NOW_MS();   // 成败都记：失败也要按 FFRDP_HS_RETRY_MS 的节奏再试 ✓
     if (ffrdp->lowlevel->send(ffrdp->lowlevel, c->peer_addr, data, 2) != 0) {
         FFRDP_SENDERR(c);
+        /* 发送失败 = 这帧根本没上线（典型：lowlevel 的 socket 由工作线程异步建，init 后
+         * 立刻发的第一发 SYN 必中 —— 直连实测 connect 要白等满一个 500ms 重传节拍）。
+         * 没上线的帧不该占满节拍：把下次重试提前到 20ms 后，socket 一就绪就补发
+         * （hs_tick + FFRDP_HS_RETRY_MS 是重试期限，回拨 hs_tick 即提前，回绕安全 ✓）。 */
+        c->hs_tick += 20 - FFRDP_HS_RETRY_MS;
         return -1;
     }
     c->hs_retry++;
