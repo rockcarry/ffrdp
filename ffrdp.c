@@ -123,7 +123,10 @@
 #define FFRDP_HS_SYN_ACK  2
 #define FFRDP_HS_ACK      3
 #define FFRDP_HS_FIN      4
-#define FFRDP_HS_RETRY_MS 500   // 重传间隔（总时限用配置的 handshake_ms）
+#define FFRDP_HS_RETRY_MS 200   // 重传间隔（总时限用配置的 handshake_ms）。
+                                // 500→200（首帧优化）：打洞刚通时首个 SYN 常被对端/中继的旧表项吃掉，
+                                // 发起端要靠重传兜底 —— 基线压测里这 500ms 白等占了 connected 耗时大头；
+                                // 直连 RTT 量级 ~20ms，200ms 已是 10 倍余量。纯发起端行为，单侧生效。
 // 握手状态（每条连接）；0 = 无握手
 #define HS_NONE     0
 #define HS_SYN_SENT 1   // 客户端发了 SYN，等 SYN-ACK
@@ -3332,7 +3335,7 @@ static int ffrdp_hs_send(FFRDPCONTEXT *ffrdp, FFRDPCONN *c, uint8_t sub)
     if (ffrdp->lowlevel->send(ffrdp->lowlevel, c->peer_addr, data, 2) != 0) {
         FFRDP_SENDERR(c);
         /* 发送失败 = 这帧根本没上线（典型：lowlevel 的 socket 由工作线程异步建，init 后
-         * 立刻发的第一发 SYN 必中 —— 直连实测 connect 要白等满一个 500ms 重传节拍）。
+         * 立刻发的第一发 SYN 必中 —— 直连实测 connect 要白等满一个 FFRDP_HS_RETRY_MS 重传节拍）。
          * 没上线的帧不该占满节拍：把下次重试提前到 20ms 后，socket 一就绪就补发
          * （hs_tick + FFRDP_HS_RETRY_MS 是重试期限，回拨 hs_tick 即提前，回绕安全 ✓）。 */
         c->hs_tick += 20 - FFRDP_HS_RETRY_MS;
